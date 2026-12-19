@@ -26,7 +26,7 @@ const QUERIES = {
   'validator-info': identity => [[CONFIG_PROGRAM, validatorInfoDiscoveryConfig(identity)]],
 };
 
-async function askOne(url, [program, config], now) {
+async function askOne(url, [program, config], now, onRefused) {
   const response = await fetch(url, {
     method: 'POST',
     redirect: 'error',
@@ -38,8 +38,9 @@ async function askOne(url, [program, config], now) {
     signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
   });
   if (response.status === 429) {
-    const restMs = parseRetryAfter(response.headers.get('retry-after'), now()) || DEFAULT_REST_MS;
-    throw Object.assign(new Error('HTTP 429'), { restMs });
+    // First thing after the answer: parallel queries look at the deadline right away.
+    onRefused(parseRetryAfter(response.headers.get('retry-after'), now()) || DEFAULT_REST_MS);
+    throw new Error('HTTP 429');
   }
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const { result, error } = await response.json();
@@ -48,38 +49,70 @@ async function askOne(url, [program, config], now) {
 }
 
 // Rest times shared by all function instances in the region (Netlify Cache API).
-// Holds an endpoint name and a time, nothing about visitors.
+// Holds an endpoint name and time slots, nothing about visitors.
 //
-// The cache has no compare-and-set: a shorter rest written to the same entry would
-// replace a longer one. So every length has its own entry, rounded up, and an
-// endpoint rests while any of them exists. Writing the same entry again only
-// restarts its life, which is never too short. The extra second covers delivery.
-const REST_LENGTHS_S = [10, 30, 60, 300, 3_600, 86_400, 604_800];
-const restKey = (url, length) => `https://0node.io/api/find-accounts/rest/${new URL(url).host}/${length}`;
+// The cache has no compare-and-set and the last write wins, so a deadline stored in
+// it could be replaced by an earlier one. Instead time is cut into slots and a rest
+// marks every slot it touches. Marks are only ever added, in any order, so nobody can
+// shorten anybody's rest; rounding to whole slots can only lengthen it.
+// Slot sizes grow so that any rest needs a handful of marks. The last one covers
+// everything longer than a month.
+const SLOTS_PER_REST = 6;
+const SLOT_SIZES_MS = [...Array.from({ length: 8 }, (_, power) => 2_000 * 6 ** power), 1e15];
+const CLOCK_MARGIN_MS = 1_000; // clocks of two instances may differ a little
+const YEAR_S = 31_536_000;
+const slotKey = (url, size, slot) => `https://0node.io/api/find-accounts/rest/${new URL(url).host}/${size}/${slot}`;
 
-export const sharedRest = (openCache, now = Date.now) => ({
-  async left(url) {
-    try {
-      const cache = await openCache();
-      if (!cache) return 0;
-      const found = await Promise.all(REST_LENGTHS_S.map(async length => {
-        const saved = await cache.match(restKey(url, length));
-        return saved ? Math.max(1, Number(await saved.text()) - now() || 0) : 0;
-      }));
-      return Math.max(...found);
-    } catch {
-      return 0; // the instance still has its own memory
-    }
-  },
-  async extend(url, ms) {
-    const length = REST_LENGTHS_S.find(seconds => seconds * 1000 >= ms) ?? REST_LENGTHS_S.at(-1);
-    try {
-      await (await openCache())?.put(restKey(url, length), new Response(String(now() + (length + 1) * 1000), {
-        headers: { 'Content-Type': 'text/plain', 'Cache-Control': `public, s-maxage=${length + 1}` },
-      }));
-    } catch { /* own memory is enough for this instance */ }
-  },
-});
+export function sharedRest(openCache, now = Date.now) {
+  // Two refused queries mark the same slots. Netlify allows 20 writes per call and
+  // silently ignores the rest, so nothing is written twice.
+  const marked = new Set();
+  return {
+    async left(url) {
+      try {
+        const cache = await openCache();
+        if (!cache) return 0;
+        const started = now();
+        const ends = await Promise.all(SLOT_SIZES_MS.map(async (size) => {
+          const current = Math.floor(started / size);
+          let slot = current;
+          while (await cache.match(slotKey(url, size, slot))) slot++;
+          return slot === current ? 0 : slot * size;
+        }));
+        return Math.max(0, Math.max(...ends) - now());
+      } catch {
+        return 0; // the instance still has its own memory
+      }
+    },
+    async extend(url, ms) {
+      const from = now() - CLOCK_MARGIN_MS;
+      const until = now() + ms + CLOCK_MARGIN_MS;
+      const size = SLOT_SIZES_MS.find(length => ms <= length * SLOTS_PER_REST);
+      try {
+        const cache = await openCache();
+        if (!cache) return;
+        if (marked.size > 1_000) marked.clear();
+        const slots = [];
+        for (let slot = Math.floor(from / size); slot * size < until; slot++) {
+          if (!marked.has(slotKey(url, size, slot))) slots.push(slot);
+        }
+        await Promise.all(slots.map(async (slot) => {
+          // A mark that outlives its slot is harmless, so it lives with a wide margin.
+          const seconds = Math.min(YEAR_S, Math.ceil(((slot + 1) * size - from) / 1000) + 60);
+          const key = slotKey(url, size, slot);
+          marked.add(key);
+          try {
+            await cache.put(key, new Response('1', {
+              headers: { 'Content-Type': 'text/plain', 'Cache-Control': `public, s-maxage=${seconds}` },
+            }));
+          } catch {
+            marked.delete(key);
+          }
+        }));
+      } catch { /* own memory is enough for this instance */ }
+    },
+  };
+}
 
 // Each endpoint at most once, skipping those that asked for a rest. Query 0 starts
 // at the first endpoint and query 1 at the second, so one lookup costs each of them
@@ -88,23 +121,26 @@ export function createAsker({ now = Date.now, shared = { left: async () => 0, ex
   const own = createRests(now);
 
   return async function ask(query, start = 0) {
+    const seen = createRests(now); // what other instances told us during this call
     let lastError = new Error('Both endpoints are over their limit');
     for (let i = 0; i < UPSTREAMS.length; i++) {
       const url = UPSTREAMS[(start + i) % UPSTREAMS.length];
-      const restElsewhere = await shared.left(url);
+      seen.extend(url, await shared.left(url));
       // Nothing may be awaited between this check and the request: a parallel query
       // could be refused in between.
-      if (restElsewhere > 0 || own.left(url) > 0) continue;
+      if (seen.left(url) > 0 || own.left(url) > 0) continue;
+      let published;
       try {
-        return await askOne(url, query, now);
+        return await askOne(url, query, now, (ms) => {
+          own.extend(url, ms);
+          published = shared.extend(url, ms);
+        });
       } catch (err) {
         lastError = err;
-        if (!err.restMs) continue;
-        own.extend(url, err.restMs);
-        await shared.extend(url, err.restMs);
+        await published; // the instance may be frozen as soon as we answer
       }
     }
-    const rests = (await Promise.all(UPSTREAMS.map(async url => Math.max(await shared.left(url), own.left(url))))).filter(ms => ms > 0);
+    const rests = UPSTREAMS.map(url => Math.max(seen.left(url), own.left(url))).filter(ms => ms > 0);
     if (rests.length > 0) lastError.retryAfter = Math.ceil(Math.min(...rests) / 1000);
     throw lastError;
   };
@@ -135,8 +171,12 @@ export async function findAccounts(request, ask = askUpstreams) {
   }
 
   try {
-    const found = await Promise.all(QUERIES[kind](body.key).map((query, index) => ask(query, index)));
-    return reply(200, { pubkeys: requirePubkeys(found.flat()) });
+    // All of them, even after a failure: a query may still be publishing a rest time,
+    // and the longest wait is the one to pass on.
+    const results = await Promise.allSettled(QUERIES[kind](body.key).map((query, index) => ask(query, index)));
+    const failures = results.filter(result => result.status === 'rejected').map(result => result.reason);
+    if (failures.length > 0) throw failures.sort((a, b) => (b?.retryAfter ?? 0) - (a?.retryAfter ?? 0))[0];
+    return reply(200, { pubkeys: requirePubkeys(results.flatMap(result => result.value)) });
   } catch (err) {
     console.warn('Account lookup failed:', err?.message);
     return reply(503, { error: 'Account lookup is unavailable' }, err?.retryAfter ? { 'Retry-After': String(err.retryAfter) } : {});

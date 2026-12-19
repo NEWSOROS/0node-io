@@ -48,7 +48,7 @@ export function validatorInfoDiscoveryConfig(identity) {
 export function parseRetryAfter(header, now = Date.now()) {
   const text = header?.trim();
   if (!text) return null;
-  const ms = /^\d+$/.test(text) ? Number(text) * 1000 : Date.parse(text) - now;
+  const ms = /^\d+(\.\d+)?$/.test(text) ? Number(text) * 1000 : Date.parse(text) - now;
   return Number.isFinite(ms) ? Math.max(0, ms) : null;
 }
 
@@ -97,6 +97,26 @@ export function chunk(items, size = MULTIPLE_ACCOUNTS_LIMIT) {
 
 export function isRateLimitError(err) {
   return err?.context?.statusCode === 429;
+}
+
+// Wraps a kit transport so that no request leaves before the endpoint's Retry-After
+// is over. Until then callers get the refusal it already gave, so to them it looks
+// exactly like asking and being refused again.
+export function restingTransport(url, send, rests) {
+  let refusal = null;
+  return async (request) => {
+    if (refusal && rests.left(url) > 0) throw refusal;
+    try {
+      return await send(request);
+    } catch (err) {
+      const restMs = isRateLimitError(err) ? parseRetryAfter(err.context.headers?.get?.('retry-after')) : null;
+      if (restMs) {
+        rests.extend(url, restMs);
+        refusal = err;
+      }
+      throw err;
+    }
+  };
 }
 
 // The provider never took the request: an HTTP error status or a network

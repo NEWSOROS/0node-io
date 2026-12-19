@@ -37,6 +37,13 @@ describe('production configuration', () => {
     expect(staking).not.toContain('const MIN_STAKE =');
   });
 
+  test('every RPC client goes through the Retry-After guard', () => {
+    const staking = read('src/modules/staking.js');
+    expect(staking.match(/createSolanaRpc\w*\(/g)).toEqual(['createSolanaRpcFromTransport(']);
+    expect(staking.match(/createDefaultRpcTransport\(/g)).toHaveLength(1);
+    expect(staking).toContain('restingTransport(url, createDefaultRpcTransport({ url }), endpointRests)');
+  });
+
   test('getProgramAccounts never relies on jsonParsed output', () => {
     // The free indexed RPCs answer getProgramAccounts with raw base64 only.
     const staking = readFileSync('src/modules/staking.js', 'utf8');

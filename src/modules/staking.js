@@ -1,6 +1,7 @@
 import {
   address,
-  createSolanaRpc,
+  createDefaultRpcTransport,
+  createSolanaRpcFromTransport,
   pipe,
   createTransactionMessage,
   setTransactionMessageFeePayerSigner,
@@ -40,8 +41,8 @@ import {
   chunk,
   createRests,
   findAccountsViaRelay,
-  parseRetryAfter,
   requirePubkeys,
+  restingTransport,
   hasParsedData,
   isRateLimitError,
   isTransportError,
@@ -292,10 +293,22 @@ function getExplorerUrl(type, id) {
   return NETWORKS[currentNetwork].explorerUrl(type, id);
 }
 
+const endpointRests = createRests(); // endpoints that named a Retry-After
+const clients = new Map(); // url → RPC client
+
+// The only way to an RPC endpoint: every request respects its Retry-After.
+function connect(url) {
+  if (!clients.has(url)) {
+    const transport = restingTransport(url, createDefaultRpcTransport({ url }), endpointRests);
+    clients.set(url, createSolanaRpcFromTransport(transport));
+  }
+  return clients.get(url);
+}
+
 function createRpc(endpointIndex = 0) {
   const endpoints = getEndpoints();
   const url = endpoints[Math.min(endpointIndex, endpoints.length - 1)];
-  return createSolanaRpc(url);
+  return connect(url);
 }
 
 async function getStakeRentLamports() {
@@ -374,7 +387,7 @@ async function findWorkingRpc() {
   for (let n = 0; n < endpoints.length; n++) {
     const i = (start + n) % endpoints.length;
     try {
-      const client = createSolanaRpc(endpoints[i]);
+      const client = connect(endpoints[i]);
       await client.getEpochInfo().send();
       if (generation !== rpcGeneration) return rpc;
       if (i !== workingEndpointIndex) console.log(`Using RPC: ${endpoints[i]}`);
@@ -392,27 +405,19 @@ async function findWorkingRpc() {
 // go round again.
 const RPC_ATTEMPT_ROUNDS = 3;
 const RPC_MAX_WAIT_MS = 10_000;
-const endpointRests = createRests(); // endpoints that named a Retry-After
 
 async function tryEndpoints(urls, request, { shouldFallback = () => true } = {}) {
   let lastError = null;
   for (let round = 0; round < RPC_ATTEMPT_ROUNDS; round++) {
     let rateLimited = false;
     for (let index = 0; index < urls.length; index++) {
-      if (endpointRests.left(urls[index]) > 0) {
-        rateLimited = true;
-        continue;
-      }
-      const client = createSolanaRpc(urls[index]);
+      const client = connect(urls[index]);
       try {
         return { client, index, result: await request(client) };
       } catch (err) {
         if (!shouldFallback(err)) throw err;
         lastError = err;
-        if (isRateLimitError(err)) {
-          rateLimited = true;
-          endpointRests.extend(urls[index], parseRetryAfter(err.context.headers?.get?.('retry-after')) ?? 0);
-        }
+        rateLimited ||= isRateLimitError(err);
         const status = err?.context?.statusCode;
         console.warn(`RPC ${urls[index]} failed:`, status ? `HTTP ${status}` : err?.message);
       }
@@ -503,7 +508,7 @@ async function getBalanceWithFallback(addrString, retries = 2) {
   for (let attempt = 0; attempt <= retries; attempt++) {
     for (let i = 0; i < endpoints.length; i++) {
       try {
-        const client = createSolanaRpc(endpoints[i]);
+        const client = connect(endpoints[i]);
         const { value } = await client.getBalance(address(addrString)).send();
         markRpcHealthy(client, i, generation);
         return value; // bigint lamports
@@ -2035,7 +2040,7 @@ async function setCustomRpc(url) {
   updateRpcStatus('Testing connection...', 'pending');
 
   try {
-    const testClient = createSolanaRpc(url);
+    const testClient = connect(url);
     await testClient.getEpochInfo().send();
 
     customRpcUrl = url;
