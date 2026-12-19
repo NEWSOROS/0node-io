@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
-import { createAsker, findAccounts } from '../netlify/lib/find-accounts.mjs';
-import { FIND_ACCOUNTS_URL, findAccountsViaRelay } from '../src/modules/rpc-accounts.js';
+import { createAsker, findAccounts, sharedRest } from '../netlify/lib/find-accounts.mjs';
+import { FIND_ACCOUNTS_URL, findAccountsViaRelay, parseRetryAfter, requirePubkeys } from '../src/modules/rpc-accounts.js';
 
 const WALLET = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU';
 const STAKE_A = '6cvBCfFXugkTqgSFVPvzhoWaLbhHWvZfSsZadWP5rryR';
@@ -52,9 +52,14 @@ describe('stake account relay', () => {
     warn.mockRestore();
   });
 
-  test('malformed upstream entries never reach the page', async () => {
-    const response = await findAccounts(post({ kind: 'validator-info', key: WALLET }), async () => [STAKE_A, undefined, '<img src=x onerror=alert(1)>']);
-    expect(await response.json()).toEqual({ pubkeys: [STAKE_A] });
+  test('a malformed answer is an error, never a shorter or empty list', async () => {
+    for (const answer of [[undefined], ['broken'], [STAKE_A, undefined, '<img src=x onerror=alert(1)>']]) {
+      expect((await findAccounts(post({ kind: 'stake-accounts', key: WALLET }), async () => answer)).status).toBe(503);
+      expect(() => requirePubkeys(answer)).toThrow();
+    }
+    globalThis.fetch = async () => Response.json({ result: [{ account: {} }] });
+    expect((await findAccounts(post({ kind: 'stake-accounts', key: WALLET }), createAsker())).status).toBe(503);
+    expect(requirePubkeys([])).toEqual([]); // a wallet without stakes is still a valid answer
   });
 
   test('one lookup costs each endpoint one query', async () => {
@@ -72,7 +77,7 @@ describe('stake account relay', () => {
       urls.push(url);
       return limited.has(url) ? new Response('', { status: 429, headers: { 'retry-after': '10' } }) : Response.json({ result: [{ pubkey: STAKE_A }] });
     };
-    const ask = createAsker(() => time);
+    const ask = createAsker({ now: () => time });
     expect(await ask(['program', { offset: 12n }])).toEqual([STAKE_A]); // the other one answers
     limited.add('https://api.mainnet-beta.solana.com');
     time = 2_000;
@@ -88,6 +93,41 @@ describe('stake account relay', () => {
     expect(await ask(['program', {}])).toEqual([STAKE_A]);
   });
 
+  test('a rest is honoured in full: long, as a date, and by other instances', async () => {
+    const start = Date.parse('2026-12-19T22:00:00Z');
+    for (const header of ['60', 'Sat, 19 Dec 2026 22:01:00 GMT']) {
+      let time = start, asked = 0;
+      globalThis.fetch = async () => { asked++; return new Response('', { status: 429, headers: { 'retry-after': header } }); };
+      const cache = new Map();
+      const store = { match: async key => cache.get(key)?.clone(), put: async (key, response) => { cache.set(key, response); } };
+      const instance = () => createAsker({ now: () => time, shared: sharedRest(async () => store) });
+      await expect(instance()(['program', {}])).rejects.toThrow();
+      expect(asked).toBe(2);
+      time = start + 59_000;
+      const refused = await instance()(['program', {}]).catch(err => err);
+      expect(asked).toBe(2);
+      expect(refused.retryAfter).toBe(1);
+      expect([...cache.keys()].join()).not.toContain(WALLET);
+      time = start + 60_001;
+      await instance()(['program', {}]).catch(() => {});
+      expect(asked).toBe(4);
+    }
+  });
+
+  test('a broken shared cache does not stop lookups', async () => {
+    const broken = sharedRest(async () => { throw new Error('no cache'); });
+    globalThis.fetch = async () => Response.json({ result: [{ pubkey: STAKE_A }] });
+    expect(await createAsker({ shared: broken })(['program', {}])).toEqual([STAKE_A]);
+  });
+
+  test('Retry-After is read as seconds or a date', () => {
+    const now = Date.parse('2026-12-19T22:00:00Z');
+    expect(parseRetryAfter('120', now)).toBe(120_000);
+    expect(parseRetryAfter('Sat, 19 Dec 2026 22:00:30 GMT', now)).toBe(30_000);
+    expect(parseRetryAfter('Sat, 19 Dec 2026 21:00:00 GMT', now)).toBe(0);
+    for (const bad of [null, undefined, '', 'soon']) expect(parseRetryAfter(bad, now)).toBeNull();
+  });
+
   test('an RPC error without a result is a failure and leaks no details', async () => {
     globalThis.fetch = async () => Response.json({ error: { code: -32005, message: 'secret detail' } });
     await expect(createAsker()(['program', {}])).rejects.toThrow('RPC error -32005');
@@ -95,16 +135,16 @@ describe('stake account relay', () => {
 
   test('the page sends the address in the body only and rejects broken answers', async () => {
     let seen;
-    globalThis.fetch = async (url, init) => { seen = { url, init }; return Response.json({ pubkeys: [STAKE_A, 'bad'] }); };
+    globalThis.fetch = async (url, init) => { seen = { url, init }; return Response.json({ pubkeys: [STAKE_A] }); };
     expect(await findAccountsViaRelay('stake-accounts', WALLET)).toEqual([STAKE_A]);
     expect(seen.url).toBe(FIND_ACCOUNTS_URL);
     expect(seen.url).not.toContain(WALLET);
-    for (const answer of [new Response('<html>'), Response.json({}), new Response('{}', { status: 503 })]) {
+    for (const answer of [new Response('<html>'), Response.json({}), Response.json({ pubkeys: [STAKE_A, 'bad'] }), Response.json({ pubkeys: 'bad' }), new Response('{}', { status: 503 })]) {
       globalThis.fetch = async () => answer;
       await expect(findAccountsViaRelay('stake-accounts', WALLET)).rejects.toThrow();
     }
-    globalThis.fetch = async () => new Response('{}', { status: 503, headers: { 'retry-after': '7' } });
-    expect((await findAccountsViaRelay('stake-accounts', WALLET).catch(err => err)).retryAfterMs).toBe(7_000);
+    globalThis.fetch = async () => new Response('{}', { status: 503, headers: { 'retry-after': '60' } });
+    expect((await findAccountsViaRelay('stake-accounts', WALLET).catch(err => err)).retryAfterMs).toBe(60_000);
   });
 
   test('the function serves the path the page asks, for POST only, with a limit', async () => {

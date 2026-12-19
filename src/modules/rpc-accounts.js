@@ -44,6 +44,21 @@ export function validatorInfoDiscoveryConfig(identity) {
   };
 }
 
+// Retry-After in ms: whole seconds or an HTTP date. null when absent or unusable.
+export function parseRetryAfter(header, now = Date.now()) {
+  const text = header?.trim();
+  if (!text) return null;
+  const ms = /^\d+$/.test(text) ? Number(text) * 1000 : Date.parse(text) - now;
+  return Number.isFinite(ms) ? Math.max(0, ms) : null;
+}
+
+// Dropping malformed entries could turn a broken answer into "no accounts", so
+// one bad entry rejects the whole list.
+export function requirePubkeys(pubkeys) {
+  if (!Array.isArray(pubkeys) || !pubkeys.every(isValidPubkey)) throw new Error('Malformed account list');
+  return [...new Set(pubkeys)];
+}
+
 export const FIND_ACCOUNTS_URL = '/api/find-accounts';
 
 // Discovery through our Netlify relay (netlify/lib/find-accounts.mjs). Throws on
@@ -56,14 +71,11 @@ export async function findAccountsViaRelay(kind, key, timeoutMs = 12_000) {
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) {
-    const seconds = Number(response.headers.get('retry-after'));
     throw Object.assign(new Error(`Relay ${response.status}`), {
-      retryAfterMs: seconds > 0 ? Math.min(seconds, 30) * 1000 : 0,
+      retryAfterMs: parseRetryAfter(response.headers.get('retry-after')) ?? 0,
     });
   }
-  const { pubkeys } = await response.json();
-  if (!Array.isArray(pubkeys)) throw new Error('Relay returned no list');
-  return pubkeys.filter(isValidPubkey);
+  return requirePubkeys((await response.json())?.pubkeys);
 }
 
 export function chunk(items, size = MULTIPLE_ACCOUNTS_LIMIT) {
