@@ -48,105 +48,38 @@ async function askOne(url, [program, config], now, onRefused) {
   return requirePubkeys(result.map(account => account?.pubkey));
 }
 
-// Rest times shared by all function instances in the region (Netlify Cache API).
-// Holds an endpoint name and time slots, nothing about visitors.
-//
-// The cache has no compare-and-set and the last write wins, so a deadline stored in
-// it could be replaced by an earlier one. Instead time is cut into slots and a rest
-// marks every slot it touches. Marks are only ever added, in any order, so nobody can
-// shorten anybody's rest; rounding to whole slots can only lengthen it.
-// Slot sizes grow so that any rest needs a handful of marks. The last one covers
-// everything longer than a month.
-const SLOTS_PER_REST = 6;
-const SLOT_SIZES_MS = [...Array.from({ length: 8 }, (_, power) => 2_000 * 6 ** power), 1e15];
-const CLOCK_MARGIN_MS = 1_000; // clocks of two instances may differ a little
-const YEAR_S = 31_536_000;
-const slotKey = (url, size, slot) => `https://0node.io/api/find-accounts/rest/${new URL(url).host}/${size}/${slot}`;
-
-export function sharedRest(openCache, now = Date.now) {
-  // Two refused queries mark the same slots. Netlify allows 20 writes per call and
-  // silently ignores the rest, so nothing is written twice.
-  const marked = new Set();
-  return {
-    async left(url) {
-      try {
-        const cache = await openCache();
-        if (!cache) return 0;
-        const started = now();
-        const ends = await Promise.all(SLOT_SIZES_MS.map(async (size) => {
-          const current = Math.floor(started / size);
-          let slot = current;
-          while (await cache.match(slotKey(url, size, slot))) slot++;
-          return slot === current ? 0 : slot * size;
-        }));
-        return Math.max(0, Math.max(...ends) - now());
-      } catch {
-        return 0; // the instance still has its own memory
-      }
-    },
-    async extend(url, ms) {
-      const from = now() - CLOCK_MARGIN_MS;
-      const until = now() + ms + CLOCK_MARGIN_MS;
-      const size = SLOT_SIZES_MS.find(length => ms <= length * SLOTS_PER_REST);
-      try {
-        const cache = await openCache();
-        if (!cache) return;
-        if (marked.size > 1_000) marked.clear();
-        const slots = [];
-        for (let slot = Math.floor(from / size); slot * size < until; slot++) {
-          if (!marked.has(slotKey(url, size, slot))) slots.push(slot);
-        }
-        await Promise.all(slots.map(async (slot) => {
-          // A mark that outlives its slot is harmless, so it lives with a wide margin.
-          const seconds = Math.min(YEAR_S, Math.ceil(((slot + 1) * size - from) / 1000) + 60);
-          const key = slotKey(url, size, slot);
-          marked.add(key);
-          try {
-            await cache.put(key, new Response('1', {
-              headers: { 'Content-Type': 'text/plain', 'Cache-Control': `public, s-maxage=${seconds}` },
-            }));
-          } catch {
-            marked.delete(key);
-          }
-        }));
-      } catch { /* own memory is enough for this instance */ }
-    },
-  };
-}
-
 // Each endpoint at most once, skipping those that asked for a rest. Query 0 starts
 // at the first endpoint and query 1 at the second, so one lookup costs each of them
 // one query.
-export function createAsker({ now = Date.now, shared = { left: async () => 0, extend: async () => {} } } = {}) {
-  const own = createRests(now);
+//
+// The rest times live in the memory of this function instance and are not shared:
+// the limit is counted per network address and instances have different ones
+// (measured 2026-12-19: 19 lookups in 5.5 s passed, one address gets about 5). A
+// refusal is addressed to the instance that received it, and it honours the term
+// in full.
+export function createAsker(now = Date.now) {
+  const rests = createRests(now);
 
   return async function ask(query, start = 0) {
-    const seen = createRests(now); // what other instances told us during this call
     let lastError = new Error('Both endpoints are over their limit');
     for (let i = 0; i < UPSTREAMS.length; i++) {
       const url = UPSTREAMS[(start + i) % UPSTREAMS.length];
-      seen.extend(url, await shared.left(url));
       // Nothing may be awaited between this check and the request: a parallel query
       // could be refused in between.
-      if (seen.left(url) > 0 || own.left(url) > 0) continue;
-      let published;
+      if (rests.left(url) > 0) continue;
       try {
-        return await askOne(url, query, now, (ms) => {
-          own.extend(url, ms);
-          published = shared.extend(url, ms);
-        });
+        return await askOne(url, query, now, ms => rests.extend(url, ms));
       } catch (err) {
         lastError = err;
-        await published; // the instance may be frozen as soon as we answer
       }
     }
-    const rests = UPSTREAMS.map(url => Math.max(seen.left(url), own.left(url))).filter(ms => ms > 0);
-    if (rests.length > 0) lastError.retryAfter = Math.ceil(Math.min(...rests) / 1000);
+    const waits = UPSTREAMS.map(url => rests.left(url)).filter(ms => ms > 0);
+    if (waits.length > 0) lastError.retryAfter = Math.ceil(Math.min(...waits) / 1000);
     throw lastError;
   };
 }
 
-const askUpstreams = createAsker({ shared: sharedRest(() => globalThis.caches?.open('find-accounts')) });
+const askUpstreams = createAsker();
 
 // Other sites must not spend our quota through their visitors' browsers.
 function isSameOrigin(request) {
@@ -171,8 +104,7 @@ export async function findAccounts(request, ask = askUpstreams) {
   }
 
   try {
-    // All of them, even after a failure: a query may still be publishing a rest time,
-    // and the longest wait is the one to pass on.
+    // All of them, even after a failure: the longest wait is the one to pass on.
     const results = await Promise.allSettled(QUERIES[kind](body.key).map((query, index) => ask(query, index)));
     const failures = results.filter(result => result.status === 'rejected').map(result => result.reason);
     if (failures.length > 0) throw failures.sort((a, b) => (b?.retryAfter ?? 0) - (a?.retryAfter ?? 0))[0];

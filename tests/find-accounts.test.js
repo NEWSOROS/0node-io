@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
-import { createAsker, findAccounts, sharedRest } from '../netlify/lib/find-accounts.mjs';
+import { createAsker, findAccounts } from '../netlify/lib/find-accounts.mjs';
 import { FIND_ACCOUNTS_URL, createRests, findAccountsViaRelay, parseRetryAfter, requirePubkeys, restingTransport } from '../src/modules/rpc-accounts.js';
 
 const WALLET = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU';
@@ -8,31 +8,6 @@ const STAKE_B = 'A7A4r3mXENbuoPcfgTRezHfno46SxWnoCDZp5eJfncT3';
 const post = (body, headers = { origin: 'https://0node.io' }) => new Request('https://0node.io/api/find-accounts', {
   method: 'POST', headers, body: typeof body === 'string' ? body : JSON.stringify(body),
 });
-// Like Netlify's cache: the last write wins and entries disappear when s-maxage is
-// over. The strict reading: their life is counted from creation, not from delivery.
-const expiringCache = (now, delay = async () => {}) => {
-  const entries = new Map();
-  return {
-    keys: () => [...entries.keys()],
-    store: {
-      async match(key) {
-        await delay();
-        const entry = entries.get(key);
-        const found = entry && entry.expires > now() ? new Response(entry.body) : undefined;
-        await delay();
-        return found;
-      },
-      async put(key, response) {
-        const body = await response.text();
-        const created = now();
-        const seconds = Number(/s-maxage=(\d+)/.exec(response.headers.get('cache-control'))[1]);
-        await delay();
-        entries.set(key, { body, expires: created + seconds * 1000 });
-        await delay();
-      },
-    },
-  };
-};
 const never = () => { throw new Error('must not ask'); };
 const realFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = realFetch; });
@@ -102,7 +77,7 @@ describe('stake account relay', () => {
       urls.push(url);
       return limited.has(url) ? new Response('', { status: 429, headers: { 'retry-after': '10' } }) : Response.json({ result: [{ pubkey: STAKE_A }] });
     };
-    const ask = createAsker({ now: () => time });
+    const ask = createAsker(() => time);
     expect(await ask(['program', { offset: 12n }])).toEqual([STAKE_A]); // the other one answers
     limited.add('https://api.mainnet-beta.solana.com');
     time = 2_000;
@@ -118,23 +93,21 @@ describe('stake account relay', () => {
     expect(await ask(['program', {}])).toEqual([STAKE_A]);
   });
 
-  test('a rest is honoured in full: long, as a date, and by other instances', async () => {
+  test('a rest is honoured in full, however long, in seconds or as a date', async () => {
     const start = Date.parse('2026-12-19T22:00:00Z');
-    for (const header of ['60', 'Sat, 19 Dec 2026 22:01:00 GMT']) {
+    const YEARS_3 = 3 * 365 * 86_400;
+    for (const [header, seconds] of [['60', 60], ['Sat, 19 Dec 2026 22:01:00 GMT', 60], [String(YEARS_3), YEARS_3]]) {
       let time = start, asked = 0;
       globalThis.fetch = async () => { asked++; return new Response('', { status: 429, headers: { 'retry-after': header } }); };
-      const { store, keys } = expiringCache(() => time);
-      const instance = () => createAsker({ now: () => time, shared: sharedRest(async () => store, () => time) });
-      await expect(instance()(['program', {}])).rejects.toThrow();
+      const ask = createAsker(() => time);
+      await expect(ask(['program', {}])).rejects.toThrow('429');
       expect(asked).toBe(2);
-      time = start + 59_000;
-      const refused = await instance()(['program', {}]).catch(err => err);
+      time = start + seconds * 1000 - 1;
+      const refused = await ask(['program', {}]).catch(err => err);
       expect(asked).toBe(2);
-      expect(refused.retryAfter).toBeGreaterThanOrEqual(1);
-      expect(refused.retryAfter).toBeLessThanOrEqual(15); // rounded up to a whole slot
-      expect(keys().join()).not.toContain(WALLET);
-      time = start + 75_000;
-      await instance()(['program', {}]).catch(() => {});
+      expect(refused.retryAfter).toBe(1);
+      time = start + seconds * 1000;
+      await ask(['program', {}]).catch(() => {});
       expect(asked).toBe(4);
     }
   });
@@ -154,40 +127,31 @@ describe('stake account relay', () => {
 
   test('no order of parallel 429s leads to an early request', async () => {
     // Virtual clock: every delay is random, every run is reproducible by its seed.
-    // Every other run has no shared cache: an instance must be right on its own too.
-    for (let seed = 1; seed <= 400; seed++) {
+    for (let seed = 1; seed <= 600; seed++) {
       let state = seed, time = 0;
-      const random = n => { state = (state * 48271) % 2147483647; return state % n; };
+      const random = (n) => { state = (state * 48271) % 2147483647; return state % n; };
       const timers = [];
-      const sleep = ms => new Promise(resolve => { timers.push({ at: time + ms, order: timers.length, resolve }); });
-      const maxDelay = 40;
-      const cacheWorks = seed % 2 === 0;
-      const { store } = expiringCache(() => time, () => sleep(random(maxDelay)));
-      const instances = Array.from({ length: 3 }, (_, id) => ({ id, ask: null }));
+      const sleep = ms => new Promise((resolve) => { timers.push({ at: time + ms, order: timers.length, resolve }); });
       const refusals = [];
       const early = [];
-      let current;
-      globalThis.fetch = async url => {
-        const instance = current;
-        for (const { by, host, at, until } of refusals) {
-          if (host !== url || time >= until) continue;
-          // Others learn through the cache; until it is delivered they cannot know.
-          if (by === instance || (cacheWorks && time > at + 3 * maxDelay)) early.push({ seed, time, until, by, instance });
-        }
-        await sleep(random(60));
-        if (random(10) < 4) return Response.json({ result: [{ pubkey: STAKE_A }] });
-        const seconds = [10, 12, 30, 45, 60][random(5)];
-        refusals.push({ by: instance, host: url, at: time, until: time + seconds * 1000 });
-        return new Response('', { status: 429, headers: { 'retry-after': String(seconds) } });
+      globalThis.fetch = (url) => {
+        for (const { host, until } of refusals) if (host === url && time < until) early.push({ seed, time, until });
+        return new Promise((resolve, reject) => {
+          sleep(random(60)).then(() => {
+            const kind = random(10);
+            if (kind < 3) return resolve(Response.json({ result: [{ pubkey: STAKE_A }] }));
+            if (kind < 5) return reject(new Error('offline'));
+            const seconds = [10, 12, 30, 45, 60][random(5)];
+            const until = time + seconds * 1000;
+            resolve(new Response('', { status: 429, headers: { 'retry-after': String(seconds) } }));
+            // Counts from the first step in which the code can know: right after the
+            // continuation of its `await fetch()`, which resolve() has just queued.
+            queueMicrotask(() => refusals.push({ host: url, until }));
+          });
+        });
       };
-      const jobs = [];
-      for (const instance of instances) {
-        const shared = sharedRest(async () => store, () => time);
-        // Mark whose request it is: set right before ask() continues into fetch.
-        const ask = createAsker({ now: () => { current = instance.id; return time; }, shared: {
-          left: async url => { const left = await shared.left(url); current = instance.id; return cacheWorks ? left : 0; }, extend: shared.extend } });
-        for (let n = 0; n < 6; n++) jobs.push(sleep(random(4) * 8_000 + random(30)).then(() => ask(['program', {}], random(2))).catch(() => {}));
-      }
+      const ask = createAsker(() => time);
+      const jobs = Array.from({ length: 14 }, () => sleep(random(6) * 8_000 + random(30)).then(() => ask(['program', {}], random(2))).catch(() => {}));
       let running = true;
       const done = Promise.all(jobs).then(() => { running = false; });
       while (running) {
@@ -205,98 +169,35 @@ describe('stake account relay', () => {
   }, 60_000);
 
   test('a refusal counts from the moment it is received', async () => {
-    // The 429 and the cache answer for a parallel query arrive in one tick, 429 first.
-    let refuse, cacheReady, asked = 0, reads = 0;
-    const tick = () => new Promise(resolve => setImmediate(resolve));
+    // In one tick: the first endpoint refuses query A, then the second endpoint fails
+    // for query B, which would go on to the first one.
+    let refuse, fail, asked = 0;
     globalThis.fetch = (url) => {
-      if (url !== 'https://api.mainnet.solana.com') return Promise.reject(new Error('offline'));
-      const answer = () => new Response('', { status: 429, headers: { 'retry-after': '60' } });
-      return ++asked === 1 ? new Promise((resolve) => { refuse = () => resolve(answer()); }) : Promise.resolve(answer());
+      if (url !== 'https://api.mainnet.solana.com') return new Promise((_, reject) => { fail = () => reject(new Error('offline')); });
+      asked++;
+      const refusal = new Response('', { status: 429, headers: { 'retry-after': '60' } });
+      return new Promise((resolve) => { refuse = () => resolve(refusal); });
     };
-    const ask = createAsker({ shared: {
-      left: () => (++reads === 2 ? new Promise((resolve) => { cacheReady = () => resolve(0); }) : Promise.resolve(0)),
-      extend: async () => {},
-    } });
-    const first = ask(['program', {}]).catch(() => {});
-    await tick();
-    const second = ask(['program', {}]).catch(() => {});
-    await tick();
+    const ask = createAsker();
+    const first = ask(['program', {}], 0).catch(() => {});
+    const second = ask(['program', {}], 1).catch(() => {});
     refuse();
-    cacheReady();
+    fail();
+    const failSecond = fail;
+    await new Promise(resolve => setImmediate(resolve));
+    if (fail !== failSecond) fail(); // query A went on to the second endpoint
     await Promise.all([first, second]);
     expect(asked).toBe(1);
   });
 
-  test('the shared cache can only lengthen a rest, in any order of writes', async () => {
-    const DAY = 86_400_000;
-    for (let seed = 1; seed <= 300; seed++) {
-      let state = seed, time = 1_797_700_000_000 + seed * 777;
-      const random = (n) => { state = (state * 48271) % 2147483647; return state % n; };
-      const { store } = expiringCache(() => time);
-      const held = [];
-      // Writes are delivered late and out of order.
-      const late = { ...store, put: (key, response) => { held.push({ key, response, created: time }); return Promise.resolve(); } };
-      const deadlines = [];
-      for (let n = 0; n < 4; n++) {
-        const ms = [10_000, 12_500, 45_000, 60_000, 7 * 60_000, 3 * DAY, 30 * DAY, 400 * DAY][random(8)];
-        deadlines.push(time + ms);
-        await sharedRest(async () => late, () => time).extend('https://api.mainnet.solana.com', ms);
-        time += random(4_000);
-      }
-      const delivered = time;
-      while (held.length > 0) {
-        const { key, response, created } = held.splice(random(held.length), 1)[0];
-        time = created; // life counted from creation
-        await store.put(key, response);
-      }
-      time = delivered;
-      const longest = Math.max(...deadlines);
-      for (const at of [delivered, delivered + (longest - delivered) / 3, longest - 1].filter(at => at >= delivered && at < delivered + 300 * DAY)) {
-        time = Math.floor(at);
-        const left = await sharedRest(async () => store, () => time).left('https://api.mainnet.solana.com');
-        expect({ seed, enough: left >= longest - time }).toEqual({ seed, enough: true });
-      }
-    }
-  });
-
-  test('one call stays within Netlify cache limits and waits for its writes', async () => {
-    for (const seconds of ['10', '12', '60', '72', '3600']) {
-      const { store } = expiringCache(Date.now);
-      let writes = 0, reads = 0, pending = 0;
-      const counted = {
-        match: (key) => { reads++; return store.match(key); },
-        async put(key, response) {
-          writes++;
-          pending++;
-          await new Promise(resolve => setTimeout(resolve, writes % 3));
-          await store.put(key, response);
-          pending--;
-        },
-      };
-      let delay = 0;
-      globalThis.fetch = async () => {
-        await new Promise(resolve => setTimeout(resolve, delay++ % 2 ? 8 : 0));
-        return new Response('', { status: 429, headers: { 'retry-after': seconds } });
-      };
-      const request = post({ kind: 'stake-accounts', key: WALLET });
-      const response = await findAccounts(request, createAsker({ shared: sharedRest(async () => counted) }));
+  test('the longest wait of a failed lookup is passed on', async () => {
+    for (const waits of [[20, 5], [5, 20], [undefined, 20], [20, undefined]]) {
+      const response = await findAccounts(post({ kind: 'stake-accounts', key: WALLET }), async (_, index) => {
+        throw Object.assign(new Error('HTTP 429'), { retryAfter: waits[index] });
+      });
       expect(response.status).toBe(503);
-      expect(Number(response.headers.get('retry-after'))).toBeGreaterThanOrEqual(Number(seconds) - 1);
-      expect(pending).toBe(0);
-      expect(writes).toBeLessThanOrEqual(20);
-      expect(reads).toBeLessThanOrEqual(100);
+      expect(response.headers.get('retry-after')).toBe('20');
     }
-  });
-
-  test('a rest of a few seconds is not stretched much for other instances', async () => {
-    let time = 1_797_700_000_123;
-    const { store } = expiringCache(() => time);
-    const rest = sharedRest(async () => store, () => time);
-    await rest.extend('https://api.mainnet.solana.com', 10_000);
-    expect(await rest.left('https://api.mainnet.solana.com')).toBeLessThanOrEqual(13_000);
-    expect(await rest.left('https://api.mainnet-beta.solana.com')).toBe(0);
-    time += 13_001;
-    expect(await rest.left('https://api.mainnet.solana.com')).toBe(0);
   });
 
   test('no page request reaches an RPC endpoint during its rest', async () => {
@@ -315,12 +216,6 @@ describe('stake account relay', () => {
     answers.push(refusal(null)); // no term named: nothing to wait for, callers back off as usual
     await expect(send()).rejects.toThrow('HTTP 429');
     expect(await send()).toBe('ok');
-  });
-
-  test('a broken shared cache does not stop lookups', async () => {
-    const broken = sharedRest(async () => { throw new Error('no cache'); });
-    globalThis.fetch = async () => Response.json({ result: [{ pubkey: STAKE_A }] });
-    expect(await createAsker({ shared: broken })(['program', {}])).toEqual([STAKE_A]);
   });
 
   test('Retry-After is read as seconds or a date', () => {
