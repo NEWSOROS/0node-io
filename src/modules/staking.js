@@ -46,6 +46,7 @@ import {
   toStakeRecords,
   validatorInfoDiscoveryConfig,
 } from './rpc-accounts.js';
+import { showEpoch } from './epoch-card.js';
 import { TX_MESSAGES, describeTxError, readSignedBlockhash } from './tx-utils.js';
 import {
   STAKE_ACCOUNT_SPACE,
@@ -597,9 +598,15 @@ function switchNetwork(networkId) {
   stakeRentLamports = null;
   minimumDelegationLamports = null;
   stakeStateCache.clear();
+  // The epoch belongs to the network we just left.
+  currentEpoch = null;
+  epochEndTime = null;
+  showEpoch(null);
+  fetchCurrentEpoch();
 
   document.querySelectorAll('.net-btn').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.network === networkId);
+    btn.setAttribute('aria-pressed', String(btn.dataset.network === networkId));
   });
 
   const badge = $('testnet-badge');
@@ -610,8 +617,12 @@ function switchNetwork(networkId) {
     .catch(() => {});
 
   if (connectedWallet) {
-    disconnectWallet();
-    setStatus(`Switched to ${NETWORKS[networkId].label}. Please reconnect wallet.`, 'pending');
+    // After the disconnect: it clears the status line when it finishes.
+    disconnectWallet().finally(() => {
+      if (currentNetwork === networkId && !connectedWallet) {
+        setStatus(`Switched to ${NETWORKS[networkId].label}. Please reconnect wallet.`, 'pending');
+      }
+    });
   }
 }
 
@@ -730,7 +741,7 @@ function showDisconnectedUI() {
 
   const navBtn = $('wallet-btn-nav');
   navBtn.classList.remove('connected');
-  navBtn.querySelector('span').textContent = 'Connect Wallet';
+  navBtn.querySelector('span').textContent = 'Connect wallet';
 
   const stakesSection = $('my-stakes');
   if (stakesSection) stakesSection.style.display = 'none';
@@ -740,7 +751,7 @@ async function updateBalance() {
   if (!walletAddr) return;
 
   const balanceEl = $('wallet-balance');
-  balanceEl.textContent = 'Loading balance...';
+  balanceEl.textContent = 'loading...';
 
   try {
     const lamports = await getBalanceWithFallback(walletAddr);
@@ -1070,10 +1081,16 @@ let epochEndTime = null;
 let epochTimerInterval = null;
 
 async function fetchCurrentEpoch() {
+  const network = currentNetwork;
   try {
     const epochInfo = await withRpcFallback(client => client.getEpochInfo().send());
+    if (network !== currentNetwork) return currentEpoch; // switched while loading
     currentEpoch = Number(epochInfo.epoch);
-    await calculateEpochEndTime(epochInfo);
+    const fetchedAt = Date.now();
+    const endsAt = await calculateEpochEndTime(epochInfo);
+    if (network === currentNetwork) {
+      showEpoch({ epoch: currentEpoch, slotIndex: epochInfo.slotIndex, slotsInEpoch: epochInfo.slotsInEpoch, fetchedAt, endsAt });
+    }
     return currentEpoch;
   } catch (_) {
     return currentEpoch;
@@ -1292,7 +1309,7 @@ function renderStakeAccounts(accounts) {
       <div class="stake-card-header">
         <div class="stake-card-info">
           <a href="${escapeHtml(getExplorerUrl('account', pubkey))}" target="_blank" rel="noopener" class="stake-address" title="${safePubkey}">${escapeHtml(truncateAddress(pubkey))}</a>
-          <span class="stake-state-badge state-${escapeHtml(state)}">${escapeHtml(label)}</span>
+          <span class="g-badge state-${escapeHtml(state)}">${escapeHtml(label)}</span>
         </div>
         <span class="stake-amount">${sol} SOL</span>
       </div>
@@ -1319,30 +1336,30 @@ function buildActionButtons({ state, hasMergeable, isOurValidator, canManage, ca
   const buttons = [];
 
   if ((state === 'active' || state === 'activating') && canManage) {
-    buttons.push(`<button type="button" class="btn btn-xs btn-outline stake-action-btn" data-action="deactivate">Deactivate</button>`);
-    buttons.push(`<button type="button" class="btn btn-xs btn-outline stake-action-btn" data-action="split">Split</button>`);
+    buttons.push(`<button type="button" class="g-btn g-btn-sm stake-action-btn" data-action="deactivate">Deactivate</button>`);
+    buttons.push(`<button type="button" class="g-btn g-btn-sm stake-action-btn" data-action="split">Split</button>`);
     if (hasMergeable) {
-      buttons.push(`<button type="button" class="btn btn-xs btn-outline stake-action-btn" data-action="merge">Merge</button>`);
+      buttons.push(`<button type="button" class="g-btn g-btn-sm stake-action-btn" data-action="merge">Merge</button>`);
     }
     // Hide Redelegate when the stake already points to our validator.
     if (!isOurValidator && !pendingTarget) {
-      buttons.push(`<button type="button" class="btn btn-xs btn-outline stake-action-btn stake-redelegate-btn" data-action="redelegate">Redelegate</button>`);
+      buttons.push(`<button type="button" class="g-btn g-btn-sm stake-action-btn stake-redelegate-btn" data-action="redelegate">Redelegate</button>`);
     }
   }
 
   if (state === 'inactive') {
     if (canWithdraw && !isLocked) {
-      buttons.push(`<button type="button" class="btn btn-xs btn-primary stake-action-btn" data-action="withdraw">Withdraw</button>`);
+      buttons.push(`<button type="button" class="g-btn g-btn-main g-btn-sm stake-action-btn" data-action="withdraw">Withdraw</button>`);
     }
     if (canWithdraw && isLocked) {
       buttons.push(`<span class="stake-wait-text">Stake lockup is still active</span>`);
     }
     if (canManage && hasMergeable) {
-      buttons.push(`<button type="button" class="btn btn-xs btn-outline stake-action-btn" data-action="merge">Merge</button>`);
+      buttons.push(`<button type="button" class="g-btn g-btn-sm stake-action-btn" data-action="merge">Merge</button>`);
     }
     if (canManage && pendingTarget) {
-      buttons.push(`<button type="button" class="btn btn-xs btn-primary stake-action-btn stake-redelegate-btn" data-action="complete-redelegate">Complete Redelegation</button>`);
-      buttons.push(`<button type="button" class="btn btn-xs btn-outline stake-action-btn" data-action="cancel-redelegate">Cancel Target</button>`);
+      buttons.push(`<button type="button" class="g-btn g-btn-main g-btn-sm stake-action-btn stake-redelegate-btn" data-action="complete-redelegate">Complete Redelegation</button>`);
+      buttons.push(`<button type="button" class="g-btn g-btn-sm stake-action-btn" data-action="cancel-redelegate">Cancel Target</button>`);
     }
   }
 
@@ -1351,8 +1368,8 @@ function buildActionButtons({ state, hasMergeable, isOurValidator, canManage, ca
     // same validator — Solana's DelegateStake on a deactivating stake
     // resets deactivation_epoch back to u64::MAX. If the stake was
     // fully active before deactivate, it's active again instantly.
-    buttons.push(`<button type="button" class="btn btn-xs btn-primary stake-action-btn" data-action="reactivate">Reactivate</button>`);
-    buttons.push(`<span class="stake-wait-text">or wait until cooldown is fully complete</span>`);
+    buttons.push(`<button type="button" class="g-btn g-btn-main g-btn-sm stake-action-btn" data-action="reactivate">Reactivate</button>`);
+    buttons.push(`<span class="stake-wait-text">or wait for full cooldown</span>`);
   }
 
   if (state === 'unknown') {
@@ -1664,11 +1681,11 @@ async function showSplitModal(stakePubkeyStr) {
     </div>
     <label class="modal-label" for="split-amount-input">Amount to split (SOL)</label>
     <div class="modal-input-group">
-      <input type="number" id="split-amount-input" class="modal-input" placeholder="0.00" min="${minStakeSol}" max="${maxSplit.toFixed(4)}" step="0.01">
-      <button type="button" class="btn btn-xs modal-max-btn" id="split-max-btn">MAX</button>
+      <input type="number" id="split-amount-input" class="g-field" placeholder="0.00" min="${minStakeSol}" max="${maxSplit.toFixed(4)}" step="0.01">
+      <button type="button" class="g-btn g-btn-sm" id="split-max-btn">MAX</button>
     </div>
     <p class="modal-hint" id="split-hint"></p>
-    <button type="button" class="btn btn-primary btn-full modal-confirm-btn" id="split-confirm-btn" disabled>Split Stake</button>
+    <button type="button" class="g-btn g-btn-main lg wide modal-confirm-btn" id="split-confirm-btn" disabled>Split Stake</button>
   `;
 
   showModal('Split Stake', html);
@@ -1744,7 +1761,7 @@ function showMergeModal(destPubkeyStr) {
       <button type="button" class="merge-option-btn" data-merge-index="${i}">
         <div class="merge-option-info">
           <span class="merge-option-addr">${escapeHtml(truncateAddress(a.pubkey))}</span>
-          <span class="stake-state-badge state-${escapeHtml(st.state)}">${escapeHtml(st.label)}</span>
+          <span class="g-badge state-${escapeHtml(st.state)}">${escapeHtml(st.label)}</span>
         </div>
         <span class="merge-option-amount">${sol} SOL</span>
       </button>
@@ -1825,7 +1842,7 @@ function showRedelegateModal(stakePubkeyStr) {
     </div>
     ${currentValidator ? `<div class="modal-info-row"><span>Current validator</span><span class="modal-info-value">${escapeHtml(truncateAddress(currentValidator))}</span></div>` : ''}
     <label class="modal-label" for="validator-search-input">Search validators</label>
-    <input type="text" id="validator-search-input" class="modal-input" placeholder="Search by vote account...">
+    <input type="text" id="validator-search-input" class="g-field" placeholder="Search by vote account...">
     <div id="validator-list" class="validator-list">
       <p class="stakes-loading"><span class="stakes-spinner" aria-hidden="true"></span>Loading validators...</p>
     </div>
@@ -2061,6 +2078,8 @@ export function initStaking() {
     .then(() => Promise.all([getStakeRentLamports(), getMinimumDelegationLamports()]))
     .catch(() => {});
 
+  fetchCurrentEpoch();
+
   updateWalletButtons();
   setTimeout(updateWalletButtons, 500);
   setTimeout(updateWalletButtons, 1500);
@@ -2138,6 +2157,7 @@ export function initStaking() {
     const visible = rpcPanel.style.display !== 'none';
     rpcPanel.style.display = visible ? 'none' : 'block';
     rpcToggle.classList.toggle('active', !visible);
+    rpcToggle.setAttribute('aria-expanded', String(!visible));
   });
 
   $('rpc-apply-btn')?.addEventListener('click', () => {

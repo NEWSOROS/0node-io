@@ -1,0 +1,4 @@
+# Supply-chain guard: never resolve a version published less than 7 days ago.
+# Frozen installs (CI, Netlify) use bun.lock as is; this only affects updates.
+[install]
+minimumReleaseAge = 604800

@@ -1,0 +1,328 @@
+/* 0node glass: plain CSS, no libraries. The g- prefix keeps these names apart from
+   the layout classes in style.css. Dark is the default theme, light is
+   data-glass="light" on <html>. */
+
+:root {
+  /* Base: neutral grey without a blue cast. Colour comes from the backdrop and the accent. */
+  --g-page: 10 10 11;
+  --g-surface: 22 22 24;
+  --g-line: 36 36 40;
+  --g-line-strong: 50 50 55;
+  --g-ink: 255 255 255;        /* main text */
+  --g-ink-2: 225 225 231;
+  --g-ink-3: 171 171 181;      /* secondary text */
+  --g-ink-4: 145 145 155;      /* quietest text that is still readable: 4.5:1 on a card */
+
+  /* Accent. 600 fills buttons (white text 4.8:1), 300 is for text and icons in the dark theme. */
+  --g-brand-300: #6cb8ff;
+  --g-brand-400: #339cff;
+  --g-brand-500: #0a84ff;
+  --g-brand-600: #0070e0;
+  --g-brand-700: #005bb8;
+  --g-good: #10b981;
+  --g-warn: #f59e0b;
+  --g-bad: #ef4444;
+
+  /* Light glass: navigation, popovers, chips. */
+  --g-glass: rgb(30 30 32 / 0.6);
+  --g-glass-filter: blur(16px) saturate(1.7) brightness(1.1);
+  --g-rim: inset 0 0.5px 0 rgb(255 255 255 / 0.38), inset 0 0 0 0.5px rgb(255 255 255 / 0.15), 0 1px 3px rgb(0 0 0 / 0.28);
+  /* Controls: buttons, fields, switches. No blur, they lie ON the glass. */
+  --g-control: rgb(110 110 110 / 0.35);
+  --g-control-hover: rgb(150 150 150 / 0.4);
+  --g-selected: rgb(255 255 255 / 0.15);
+  --g-well: rgb(0 0 0 / 0.34);          /* groove under a switch */
+  --g-thumb: rgb(235 235 245 / 0.28);   /* selected item in the groove */
+  /* Dense glass: cards with numbers. Opaque here, this is the phone. */
+  --g-card: rgb(var(--g-surface) / 0.95);
+  --g-card-filter: none;
+  --g-card-edge: rgb(255 255 255 / 0.075);
+  --g-card-rim: 0 1px 3px rgb(0 0 0 / 0.3);
+  --g-card-inner: rgb(255 255 255 / 0.045); /* block inside a card: one step up, not a second frame */
+  --g-rings: 0.5;
+  color-scheme: dark;
+}
+
+[data-glass='light'] {
+  --g-page: 243 244 247;
+  --g-surface: 255 255 255;
+  --g-line: 235 236 240;
+  --g-line-strong: 221 222 228;
+  --g-ink: 17 17 20;
+  --g-ink-2: 32 33 38;
+  --g-ink-3: 94 95 104;
+  --g-ink-4: 113 114 123;
+  --g-brand-300: #005bb8; /* accent text and icons are darker in the light theme */
+  --g-glass: rgb(255 255 255 / 0.62);
+  --g-glass-filter: blur(16px) saturate(1.7);
+  --g-rim: inset 0 0.5px 0 rgb(255 255 255 / 0.9), inset 0 0 0 0.5px rgb(0 0 0 / 0.09), 0 1px 3px rgb(0 0 0 / 0.08);
+  --g-control: rgb(118 118 128 / 0.13);
+  --g-control-hover: rgb(118 118 128 / 0.22);
+  --g-selected: rgb(118 118 128 / 0.2);
+  --g-well: rgb(118 118 128 / 0.12);
+  --g-thumb: rgb(255 255 255 / 0.95);
+  --g-card: rgb(var(--g-surface) / 0.95);
+  --g-card-edge: rgb(0 0 0 / 0.07);
+  --g-card-rim: 0 1px 3px rgb(0 0 0 / 0.05), 0 8px 24px -12px rgb(0 0 0 / 0.12);
+  --g-card-inner: rgb(118 118 128 / 0.07);
+  --g-rings: 0.07;
+  color-scheme: light;
+}
+
+/* Cards are glass only on wide screens: on a phone full-width cards leave almost no
+   backdrop to see, while the blur still drains the battery. */
+@media (min-width: 1024px) {
+  :root {
+    --g-card: rgb(24 24 27 / 0.64);
+    --g-card-filter: blur(18px) saturate(1.6);
+    --g-card-rim: inset 0 0.5px 0 rgb(255 255 255 / 0.26), inset 0 0 0 0.5px rgb(255 255 255 / 0.07), 0 1px 3px rgb(0 0 0 / 0.3);
+  }
+  [data-glass='light'] {
+    --g-card: rgb(255 255 255 / 0.72);
+    --g-card-filter: blur(18px) saturate(1.6);
+    --g-card-rim: inset 0 0.5px 0 rgb(255 255 255 / 0.95), inset 0 0 0 0.5px rgb(0 0 0 / 0.05), 0 1px 3px rgb(0 0 0 / 0.06), 0 10px 30px -14px rgb(0 0 0 / 0.16);
+  }
+}
+
+/* The system asks for less transparency or more contrast: glass becomes a plain panel. */
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :root,
+  [data-glass='light'] {
+    --g-glass: rgb(var(--g-surface));
+    --g-glass-filter: none;
+    --g-card: rgb(var(--g-surface));
+    --g-card-filter: none;
+    --g-rings: 0;
+  }
+}
+
+/* ---- Backdrop. Glass needs something to refract: quiet, motionless rings. ---- */
+.g-page {
+  background: rgb(var(--g-page));
+  color: rgb(var(--g-ink-2));
+}
+.g-rings {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background: no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1440' height='1100' viewBox='0 0 1440 1100'%3E%3Cg fill='none' transform='translate(150 60)'%3E%3Ccircle r='150' stroke='%230f5c73' stroke-width='46' stroke-dasharray='285 18'/%3E%3Ccircle r='246' stroke='%23153b6b' stroke-width='51' stroke-dasharray='590 23'/%3E%3Ccircle r='342' stroke='%230b4a52' stroke-width='56' stroke-dasharray='992 28'/%3E%3Ccircle r='438' stroke='%231b2f66' stroke-width='61' stroke-dasharray='832 33'/%3E%3Ccircle r='534' stroke='%230c3d4d' stroke-width='66' stroke-dasharray='1282 38'/%3E%3Ccircle r='640' stroke='%2314294f' stroke-width='71' stroke-dasharray='1856 43'/%3E%3Ccircle r='756' stroke='%230a2c36' stroke-width='76' stroke-dasharray='1436 48'/%3E%3Ccircle r='884' stroke='%23101f3a' stroke-width='81' stroke-dasharray='2122 53'/%3E%3Ccircle r='1024' stroke='%230a1c24' stroke-width='86' stroke-dasharray='2970 58'/%3E%3Ccircle r='1176' stroke='%230c1424' stroke-width='91' stroke-dasharray='2234 63'/%3E%3C/g%3E%3C/svg%3E");
+  opacity: var(--g-rings);
+  -webkit-mask-image: linear-gradient(#000 30%, transparent 96%);
+  mask-image: linear-gradient(#000 30%, transparent 96%);
+}
+
+/* ---- Material ---- */
+/* .g-panel goes on an element without position: fixed inside.
+   .g-layer is an empty first child for elements that may get a fixed descendant
+   (a menu that opens a dialog); the parent needs position + isolation: isolate. */
+.g-panel,
+.g-layer {
+  background-color: var(--g-glass);
+  -webkit-backdrop-filter: var(--g-glass-filter);
+  backdrop-filter: var(--g-glass-filter);
+  box-shadow: var(--g-rim);
+}
+.g-panel { border-radius: 20px; }
+.g-layer {
+  position: absolute;
+  inset: 0;
+  z-index: -10;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.g-card {
+  border: 1px solid var(--g-card-edge);
+  border-radius: 20px;
+  padding: 20px;
+  background-color: var(--g-card);
+  -webkit-backdrop-filter: var(--g-card-filter);
+  backdrop-filter: var(--g-card-filter);
+  box-shadow: var(--g-card-rim);
+}
+/* The glass of a card would trap a dialog opened inside it, so the card drops its
+   glass while the dialog is open. Hide closed dialogs with the hidden attribute:
+   one hidden by a style counts as open and the card would stay without glass. */
+.g-card:has(.g-overlay:not([hidden])) { --g-card-filter: none; }
+.g-inner {
+  border-radius: 16px;
+  padding: 14px 16px;
+  background: var(--g-card-inner);
+}
+
+/* ---- Buttons ---- */
+.g-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 0;
+  border-radius: 999px;
+  padding: 10px 18px;
+  font-weight: 400;
+  font-size: 13.3333px;
+  line-height: normal;
+  font-family: inherit;
+  color: rgb(var(--g-ink-2));
+  background: var(--g-control);
+  box-shadow: var(--g-rim);
+  cursor: pointer;
+  text-decoration: none;
+  transition: background-color 0.2s;
+}
+.g-btn:hover:not(:disabled) { background: var(--g-control-hover); }
+.g-btn:focus-visible,
+.g-tab:focus-visible { outline: 2px solid var(--g-brand-400); outline-offset: 2px; }
+.g-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.g-btn > svg { flex-shrink: 0; }
+.g-btn-main {
+  color: #fff;
+  background: var(--g-brand-600);
+  box-shadow: inset 0 0.5px 0 rgb(255 255 255 / 0.4), inset 0 0 0 0.5px rgb(255 255 255 / 0.14);
+}
+.g-btn-main:hover:not(:disabled) { background: var(--g-brand-700); }
+.g-btn-sm { padding: 6px 12px; font-size: 12px; line-height: 16px; }
+
+/* ---- Fields. Do not set a height: the padding would clip the text. ---- */
+.g-field {
+  box-sizing: border-box;
+  width: 100%;
+  border: 1px solid transparent;
+  border-radius: 20px; /* a pill on one line, a rounded block as a textarea */
+  padding: 10px 16px;
+  font-weight: 400;
+  font-size: 13.3333px;
+  line-height: normal;
+  font-family: inherit;
+  color: rgb(var(--g-ink));
+  background-color: var(--g-control);
+  box-shadow: var(--g-rim);
+}
+.g-field::placeholder { color: rgb(var(--g-ink-4)); opacity: 1; }
+.g-field:focus { outline: none; border-color: var(--g-brand-400); box-shadow: 0 0 0 2px rgb(10 132 255 / 0.25); }
+/* Browsers paint the option list with the field colour: transparent is unreadable. */
+.g-field option { background: rgb(var(--g-surface)); color: rgb(var(--g-ink)); }
+
+/* ---- Switch and tabs ---- */
+.g-tabs {
+  display: flex;
+  width: fit-content;
+  max-width: 100%;
+  gap: 4px;
+  border-radius: 999px;
+  padding: 3px;
+  background: var(--g-well);
+  box-shadow: inset 0 0 0 0.5px var(--g-card-edge);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.g-tab {
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 999px;
+  padding: 8px 16px;
+  font-weight: 400;
+  font-size: 13.3333px;
+  line-height: normal;
+  font-family: inherit;
+  white-space: nowrap;
+  color: rgb(var(--g-ink-3));
+  background: none;
+  cursor: pointer;
+}
+.g-tab:hover { color: rgb(var(--g-ink)); }
+.g-tab[aria-pressed='true'],
+.g-tab[aria-selected='true'] {
+  font-weight: 600;
+  color: rgb(var(--g-ink));
+  background: var(--g-thumb);
+  box-shadow: var(--g-rim);
+}
+
+/* ---- State badge. 13px: a pill on one line, a block on two. ---- */
+.g-badge {
+  --tone: var(--g-ink-3);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 13px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  color: rgb(var(--tone));
+  background: rgb(var(--tone) / 0.12);
+  box-shadow: inset 0 0 0 1px rgb(var(--tone) / 0.24);
+}
+.g-badge::before { content: ''; flex-shrink: 0; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.g-good { --tone: 110 231 183; }
+.g-warn { --tone: 252 211 77; }
+.g-bad { --tone: 252 165 165; }
+.g-info { --tone: 108 184 255; }
+[data-glass='light'] .g-good { --tone: 6 95 70; }
+[data-glass='light'] .g-warn { --tone: 146 64 14; }
+[data-glass='light'] .g-bad { --tone: 185 28 28; }
+[data-glass='light'] .g-info { --tone: 0 91 184; }
+
+/* ---- Dialog. Opaque: nothing worth showing through, and it has to be read. ---- */
+.g-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
+  background: rgb(0 0 0 / 0.5);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+}
+.g-overlay[hidden] { display: none; }
+.g-window {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 28rem;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  border: 1px solid var(--g-card-edge);
+  border-radius: 24px;
+  padding: 24px;
+  color: rgb(var(--g-ink-2));
+  background: rgb(var(--g-surface));
+  box-shadow: 0 8px 30px rgb(0 0 0 / 0.3);
+}
+
+/* ---- Gauge (gauge.js): a dial under glass ---- */
+.g-gauge {
+  --lit: rgb(255 255 255 / 0.17);
+  --body: rgb(255 255 255 / 0.05);
+  --edge: rgb(255 255 255 / 0.11);
+  --rim-lit: rgb(255 255 255 / 0.62);
+  --rim: rgb(255 255 255 / 0.12);
+  --groove: rgb(0 0 0 / 0.38);
+  --shine: rgb(255 255 255 / 0.2);
+  --hub: rgb(120 120 132);
+  display: block;
+  width: 100%;
+  height: 132px;
+}
+[data-glass='light'] .g-gauge {
+  --lit: rgb(255 255 255 / 0.95);
+  --body: rgb(255 255 255 / 0.5);
+  --edge: rgb(118 118 128 / 0.16);
+  --rim-lit: rgb(255 255 255);
+  --rim: rgb(118 118 128 / 0.28);
+  --groove: rgb(118 118 128 / 0.16);
+  --shine: rgb(255 255 255 / 0.75);
+  --hub: rgb(150 150 162);
+}
+.g-gauge text { fill: var(--zone, rgb(var(--g-ink-4))); font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.g-gauge .needle { fill: rgb(var(--g-ink)); }
+.g-gauge .ticks { stroke: rgb(var(--g-ink-4) / 0.75); }
+.g-gauge[data-empty='true'] .needle { opacity: 0.3; }
+
+/* Stepped spinner: a smooth one repaints the page on every screen frame. */
+.g-spin { animation: g-spin 1s steps(24) infinite; }
+@keyframes g-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .g-spin { animation-duration: 3s; } }

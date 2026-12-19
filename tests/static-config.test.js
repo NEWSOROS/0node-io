@@ -1,5 +1,9 @@
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+
+const read = file => readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+const PAGES = ['index.html', ...readdirSync('public').filter(name => name.endsWith('.html')).map(name => `public/${name}`)];
 
 describe('production configuration', () => {
   test('Netlify uses a frozen lockfile and does not cache sw.js as an immutable asset', () => {
@@ -19,7 +23,11 @@ describe('production configuration', () => {
 
   test('service worker cache version is explicitly bumped', () => {
     const sw = readFileSync('public/sw.js', 'utf8');
-    expect(sw).toContain("const CACHE_NAME = '0node-v5'");
+    expect(sw).toContain("const CACHE_NAME = '0node-v6'");
+  });
+
+  test('the service worker never caches the API', () => {
+    expect(read('public/sw.js')).toMatch(/pathname\.startsWith\('\/api\/'\)\) return;/);
   });
 
   test('staking minimum and rent are read from the active RPC', () => {
@@ -48,6 +56,57 @@ describe('production configuration', () => {
     const urls = readFileSync('public/sitemap.xml', 'utf8').match(/<loc>[^<]+<\/loc>/g) ?? [];
     expect(urls.length).toBeGreaterThan(0);
     expect(urls.filter(url => url.includes('#'))).toEqual([]);
+  });
+
+  test('every inline script is allowed by its CSP hash and nothing else is', () => {
+    const csp = read('netlify.toml').match(/Content-Security-Policy = "([^"]+)"/)[1];
+    const scriptSrc = csp.split(';').map(part => part.trim()).find(part => part.startsWith('script-src'));
+    expect(scriptSrc).not.toMatch(/unsafe-|https?:|data:|\*/);
+    const hashes = PAGES.flatMap(page => [...read(page).matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)])
+      .map(([, code]) => `'sha256-${createHash('sha256').update(code).digest('base64')}'`);
+    expect(new Set(scriptSrc.match(/'sha256-[^']+'/g))).toEqual(new Set(hashes));
+  });
+
+  test('pages load nothing from other origins and have no inline handlers', () => {
+    for (const page of PAGES) {
+      const html = read(page);
+      expect(html).not.toMatch(/<(?:script|img|iframe|source)\b[^>]*\bsrc=["'](?:https?:)?\/\//);
+      expect(html).not.toMatch(/<link\b(?=[^>]*rel="(?:stylesheet|preload|icon|manifest)")[^>]*href=["'](?:https?:)?\/\//);
+      expect(html).not.toMatch(/<[^>]+\son[a-z]+=/i);
+      for (const [link] of html.matchAll(/<a\b[^>]*target="_blank"[^>]*>/g)) expect(link).toContain('noopener');
+    }
+  });
+
+  test('every page sets the theme before its styles and keeps the switch', () => {
+    for (const page of PAGES) {
+      const html = read(page);
+      expect(html.indexOf('<script src="/theme.js">')).toBeGreaterThan(html.indexOf('name="theme-color"'));
+      expect(html.indexOf('rel="stylesheet"')).toBeGreaterThan(html.indexOf('/theme.js'));
+      expect(html).toContain('id="theme-btn"');
+    }
+  });
+
+  test('files precached by the service worker exist', () => {
+    const assets = read('public/sw.js').match(/STATIC_ASSETS = \[([^\]]+)\]/)[1].match(/'\/[^']+'/g).map(item => item.slice(1, -1));
+    expect(assets.length).toBeGreaterThan(3);
+    expect(assets.filter(asset => !existsSync(`public${asset}`))).toEqual([]);
+  });
+
+  test('every storage key is disclosed in the privacy notice', () => {
+    const code = ['public/theme.js', ...readdirSync('src/modules').map(name => `src/modules/${name}`)].map(read).join('\n');
+    const keys = new Set(code.match(/(?<=')0node[-_][a-z_-]+(?=')/g));
+    expect(keys.size).toBeGreaterThan(4);
+    const notice = read('public/privacy.html');
+    expect([...keys].filter(key => !notice.includes(`<code>${key}</code>`))).toEqual([]);
+  });
+
+  test('ids used by the modules exist in the page', () => {
+    const html = read('index.html');
+    const dynamic = new Set(['retry-stakes', 'retry-empty-stakes', 'stake-modal-overlay', 'split-amount-input', 'split-confirm-btn', 'split-hint', 'split-max-btn', 'validator-list', 'validator-search-input']);
+    const code = readdirSync('src/modules').map(name => read(`src/modules/${name}`)).join('\n');
+    const ids = new Set([...code.matchAll(/(?:\$|getElementById)\('([a-z-]+)'\)|(?:elId|hostId): '([a-z-]+)'/g)].map(match => match[1] ?? match[2]));
+    expect(ids.size).toBeGreaterThan(20);
+    expect([...ids].filter(id => !dynamic.has(id) && !html.includes(`id="${id}"`))).toEqual([]);
   });
 
   test('CI and Netlify pin the same Bun version', () => {

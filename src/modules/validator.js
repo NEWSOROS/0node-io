@@ -1,63 +1,29 @@
 // ============================================
 // 0node Validator Stats
 //
-// Source of truth: Stakewiz API (https://api.stakewiz.com). They index
-// validators once stake is activated and expose all the numbers we show:
-// APYs (total/staking/jito), commission, uptime, voting stats, stake weight.
+// Stakewiz (https://stakewiz.com) indexes validators and has every number we
+// show: APYs, commission, uptime, voting stats, stake weight.
 //
 // Resolution order on page load:
 //   1. localStorage cache (instant paint, even if stale)
-//   2. Stakewiz API (authoritative, replaces cache on success)
-//   3. Explicit unavailable state (we never present hardcoded metrics as live)
+//   2. Our relay, /api/validator-stats (netlify/functions): works where an ISP
+//      blocks Stakewiz, and keeps the last known numbers during its outages
+//   3. Stakewiz directly, if the relay does not answer
+//   4. Explicit unavailable state (we never present hardcoded metrics as live)
 //
-// TTL = 5 min. Cached data remains visible during an outage, but its age and
-// the failed refresh are shown explicitly.
-//
-// Note on pubkey usage: we query by vote account (6cvBCfFX...rryR).
-// The identity pubkey (6NDen7aDi...Q5Pg) isn't used here — it's only
-// for node-level infra tools.
+// Old data stays visible during an outage, but its age is shown explicitly.
 // ============================================
 
-const VOTE_ACCOUNT = '6cvBCfFXugkTqgSFVPvzhoWaLbhHWvZfSsZadWP5rryR';
-const API_URL = `https://api.stakewiz.com/validator/${VOTE_ACCOUNT}`;
+import { glassGauge } from './gauge.js';
+import { fetchRelay, fetchStakewiz, parseSnapshot } from './validator-stats.js';
+
 const CACHE_KEY = '0node_validator_stats';
-const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
-const API_TIMEOUT = 8_000;
+const REFRESH_MS = 5 * 60 * 1000;
+// The CDN may serve an answer up to 65 minutes old while it refreshes it.
+// Anything older means Stakewiz has stopped answering.
+const STALE_MS = 90 * 60 * 1000;
 
-const FIELD_RANGES = {
-  total_apy: [0, 100],
-  staking_apy: [0, 100],
-  jito_apy: [0, 100],
-  commission: [0, 100],
-  uptime: [0, 100],
-  vote_success: [0, 100],
-  skip_rate: [0, 100],
-  stake_weight: [0, 100],
-};
-
-// Stakewiz has returned commission both as a percent (5) and as basis points
-// (500). Normalize at the API boundary and reject impossible values before
-// they can reach the page or persist in localStorage.
-export function normalizeValidatorStats(raw) {
-  if (!raw || typeof raw !== 'object') throw new Error('Invalid validator stats payload');
-
-  const normalized = {};
-  for (const [key, [min, max]] of Object.entries(FIELD_RANGES)) {
-    if (raw[key] == null || raw[key] === '') continue;
-    let value = Number(raw[key]);
-    if (!Number.isFinite(value)) continue;
-    if (key === 'commission' && value > 100 && value <= 10_000) value /= 100;
-    if (value < min || value > max) continue;
-    normalized[key] = value;
-  }
-
-  if (Object.keys(normalized).length === 0) {
-    throw new Error('Validator stats payload contains no valid metrics');
-  }
-  return normalized;
-}
-
-// All metrics the "Validator Performance" section shows. Each row:
+// Metrics shown as text. Each row:
 //   key      — field name in the Stakewiz response
 //   elId     — DOM id of the stat-value span
 //   decimals — precision in the animated number
@@ -66,44 +32,46 @@ const FIELDS = [
   { key: 'staking_apy',  elId: 'stat-staking-apy',  decimals: 2, label: 'Staking APY' },
   { key: 'jito_apy',     elId: 'stat-jito-apy',     decimals: 2, label: 'Jito MEV APY' },
   { key: 'commission',   elId: 'stat-commission',   decimals: 0, label: 'Commission' },
-  { key: 'uptime',       elId: 'stat-uptime',       decimals: 1, label: 'Uptime' },
-  { key: 'vote_success', elId: 'stat-vote-success', decimals: 2, label: 'Voting Rate' },
-  { key: 'skip_rate',    elId: 'stat-skip-rate',    decimals: 2, label: 'Skip Rate' },
-  { key: 'stake_weight', elId: 'stat-stake-weight', decimals: 4, label: 'Stake Weight' },
+  { key: 'stake_weight', elId: 'stat-stake-weight', decimals: 2, label: 'Stake Weight' },
 ];
+
+// Metrics shown as gauges. Zone colours are CSS variables, so a gauge follows
+// the theme without being redrawn.
+const HIGHER_IS_BETTER = [[0.6, 'var(--zone-bad)'], [0.85, 'var(--zone-warn)'], [1, 'var(--zone-good)']];
+const LOWER_IS_BETTER = [[0.3, 'var(--zone-good)'], [0.6, 'var(--zone-warn)'], [1, 'var(--zone-bad)']];
+const DIALS = [
+  { key: 'uptime',       hostId: 'dial-uptime', options: { label: 'Uptime', zones: HIGHER_IS_BETTER } },
+  { key: 'vote_success', hostId: 'dial-vote',   options: { label: 'Voting rate', decimals: 2, zones: HIGHER_IS_BETTER } },
+  { key: 'skip_rate',    hostId: 'dial-skip',   options: { label: 'Skip rate', decimals: 2, max: 10, zones: LOWER_IS_BETTER } },
+];
+const gauges = new Map(); // metric key → gauge
 
 function getCached() {
   try {
     const raw = localStorage.getItem(CACHE_KEY);
-    if (!raw) return null;
-    const { data, ts } = JSON.parse(raw);
-    const age = Date.now() - Number(ts || 0);
-    return { data: normalizeValidatorStats(data), fresh: age < CACHE_TTL, age };
+    return raw ? parseSnapshot(JSON.parse(raw)) : null;
   } catch {
     try { localStorage.removeItem(CACHE_KEY); } catch (_) { /* storage unavailable */ }
     return null;
   }
 }
 
-function setCache(data) {
+function setCache(snapshot) {
   try {
-    localStorage.setItem(CACHE_KEY, JSON.stringify({ data, ts: Date.now() }));
+    localStorage.setItem(CACHE_KEY, JSON.stringify(snapshot));
   } catch { /* quota exceeded — ignore */ }
 }
 
 async function fetchStats() {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), API_TIMEOUT);
-  let response;
+  let snapshot;
   try {
-    response = await fetch(API_URL, { signal: controller.signal });
-  } finally {
-    clearTimeout(timeout);
+    snapshot = await fetchRelay();
+  } catch (err) {
+    console.warn('Stats relay failed, asking Stakewiz directly:', err?.message);
+    snapshot = { data: await fetchStakewiz(8_000), ts: Date.now() };
   }
-  if (!response.ok) throw new Error(`API ${response.status}`);
-  const data = normalizeValidatorStats(await response.json());
-  setCache(data);
-  return data;
+  setCache(snapshot);
+  return snapshot;
 }
 
 // --- Loading / error UI helpers ---
@@ -140,11 +108,16 @@ function markMetricsUnavailable() {
     el.textContent = '—';
     el.classList.add('stat-error');
   }
+  for (const gauge of gauges.values()) gauge.set(null);
 }
 
 // --- Animation ---
 
-function animateValue(el, target, decimals, duration = 1500) {
+function animateValue(el, target, decimals, duration = 600) {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    el.textContent = target.toFixed(decimals);
+    return;
+  }
   const start = parseFloat(el.textContent) || 0;
   const startTime = performance.now();
 
@@ -169,7 +142,7 @@ function formatAge(ageMs) {
   return `${hours}h old`;
 }
 
-function applyStats(data, source = 'api', age = 0) {
+function applyStats({ data, ts }, refreshing = false) {
   clearLoading();
 
   for (const field of FIELDS) {
@@ -177,6 +150,15 @@ function applyStats(data, source = 'api', age = 0) {
     if (!el || data[field.key] == null) continue;
     el.classList.remove('stat-error');
     animateValue(el, parseFloat(data[field.key]), field.decimals);
+  }
+
+  for (const [key, gauge] of gauges) {
+    if (data[key] != null) gauge.set(data[key]);
+  }
+
+  const yieldInfo = document.getElementById('stat-yield');
+  if (yieldInfo && data.total_apy != null) {
+    yieldInfo.textContent = `About ${data.total_apy.toFixed(2)} SOL a year on a 100 SOL stake at today’s rate.`;
   }
 
   // Total APY also shown inline in the staking panel.
@@ -191,52 +173,46 @@ function applyStats(data, source = 'api', age = 0) {
     commissionInfo.textContent = `0node (${data.commission}% fee)`;
   }
 
-  // Hero badge — first thing the user sees.
-  const badge = document.getElementById('badge-commission');
-  if (badge && data.commission != null) {
-    badge.textContent = `${data.commission}% Commission`;
-  }
-
   const updated = document.getElementById('stats-updated');
   if (updated) {
-    updated.classList.remove('stats-updated-error');
-    if (source === 'cache') {
-      updated.textContent = `Showing cached data (${formatAge(age)}), refreshing...`;
-    } else {
-      const now = new Date();
-      updated.textContent = `Updated ${now.toLocaleTimeString()}`;
-    }
+    const age = Date.now() - ts;
+    const stale = !refreshing && age > STALE_MS;
+    updated.classList.toggle('stats-updated-error', stale);
+    if (refreshing) updated.textContent = `Showing cached data (${formatAge(age)}), refreshing...`;
+    else if (stale) updated.textContent = `Stakewiz is not answering — last known data, ${formatAge(age)}.`;
+    else updated.textContent = `Updated ${new Date(ts).toLocaleTimeString()}`;
   }
 }
 
 // --- Entry ---
 
 export function initValidatorStats() {
-  // 1. Paint from cache immediately if available, else show skeletons.
-  const cached = getCached();
-  if (cached?.data) {
-    applyStats(cached.data, 'cache', cached.age);
-  } else {
-    setAllLoading();
+  for (const { key, hostId, options } of DIALS) {
+    const host = document.getElementById(hostId);
+    if (host) gauges.set(key, glassGauge(host, options));
   }
 
-  // 2. Fetch fresh data from the API.
+  // Paint from cache immediately if available, else show skeletons.
+  const cached = getCached();
+  if (cached) applyStats(cached, true);
+  else setAllLoading();
+
   fetchStats()
-    .then(data => applyStats(data, 'api'))
+    .then(snapshot => applyStats(snapshot))
     .catch(err => {
-      console.warn('Stakewiz API fetch failed:', err.message);
-      if (cached?.data) {
-        markErrorOnUpdatedRow(`Live metrics unavailable — cached data is ${formatAge(cached.age)}. Retrying automatically.`);
+      console.warn('Validator stats are unavailable:', err?.message);
+      if (cached) {
+        markErrorOnUpdatedRow(`Live metrics unavailable — cached data is ${formatAge(Date.now() - cached.ts)}. Retrying automatically.`);
       } else {
         markMetricsUnavailable();
         markErrorOnUpdatedRow('Live metrics unavailable. Retrying automatically.');
       }
     });
 
-  // 4. Background refresh every TTL. Silent on failure — old numbers remain.
+  // Background refresh. Silent on failure — old numbers remain.
   setInterval(() => {
     fetchStats()
-      .then(data => applyStats(data, 'api'))
-      .catch(() => { /* silent — cached/fallback data stays on screen */ });
-  }, CACHE_TTL);
+      .then(snapshot => applyStats(snapshot))
+      .catch(() => { /* silent — data already on screen stays */ });
+  }, REFRESH_MS);
 }

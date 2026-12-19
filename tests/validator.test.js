@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { normalizeValidatorStats } from '../src/modules/validator.js';
+import { normalizeValidatorStats } from '../src/modules/validator-stats.js';
 
 describe('normalizeValidatorStats', () => {
   test('normalizes Stakewiz basis-point commission', () => {

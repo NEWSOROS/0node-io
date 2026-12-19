@@ -1,9 +1,9 @@
-const CACHE_NAME = '0node-v5';
+const CACHE_NAME = '0node-v6';
 const STATIC_ASSETS = [
   '/',
+  '/theme.js',
+  '/fonts/inter-latin.woff2',
   '/logo.svg',
-  '/logo-hero.svg',
-  '/logo.png',
   '/logo.ico',
   '/manifest.json',
 ];
@@ -37,6 +37,8 @@ self.addEventListener('fetch', (event) => {
   // and must never be cached.
   if (request.method !== 'GET') return;
   if (url.origin !== self.location.origin) return;
+  // Live data: a cached answer would show old metrics as current.
+  if (url.pathname.startsWith('/api/')) return;
 
   // HTML navigations: network-first. Online visitors always get the live
   // shell pointing at the current content-hashed bundle; the cached '/'
