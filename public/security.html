@@ -74,8 +74,9 @@
       <ul>
         <li>Staking runs entirely in your browser. No database, no login, no
             analytics, no third-party trackers. The only server-side code is
-            a read-only relay of our validator's public metrics: it takes no
-            input and never sees your wallet.</li>
+            two read-only relays: one for our validator's public metrics, one
+            that looks up the stake accounts of the address you connect. They
+            never receive keys, signatures or transactions and store nothing.</li>
         <li>Strict Content-Security-Policy: <code>script-src 'self'</code>
             with a sha256 allow-list for the single inline JSON-LD block,
             no <code>'unsafe-inline'</code> or <code>'unsafe-eval'</code>.</li>

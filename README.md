@@ -2,8 +2,8 @@
 
 Client-side Solana staking interface for the 0node validator. The site is a
 static Vite application: it has no database, analytics, or custody of wallet
-keys. The only server-side code is a read-only relay of the validator's public
-metrics (`netlify/functions/validator-stats.mjs`). Transactions are built in the browser and signed by the user's
+keys. The only server-side code is two read-only Netlify functions: the validator's
+public metrics and the stake-account lookup for a wallet address. Transactions are built in the browser and signed by the user's
 wallet extension.
 
 ## Development
@@ -44,15 +44,17 @@ cache invariants.
 - `src/modules/epoch-card.js` — current epoch, its progress and time left.
 - `src/glass.css`, `src/style.css` — material and both themes; layout of the home page.
 - `public/theme.js`, `public/pages.css` — light/dark switch for every page; styles of the secondary pages.
+- `netlify/functions/find-accounts.mjs`, `netlify/lib/find-accounts.mjs` — `POST /api/find-accounts`: same-origin only, two fixed queries, rate limited, never logs the address.
 - `netlify.toml` — build command, redirects, CSP, and cache headers.
 - `public/sw.js` — same-origin offline shell and asset cache.
 
 Free public RPCs differ in what they serve: the endpoint that still answers
 `getProgramAccounts` returns raw base64 only and throttles bursts, while the
 jsonParsed-capable ones refuse indexed queries. Stake accounts and validator
-info are therefore discovered as pubkeys only (zero-length `dataSlice`) on
-`indexedEndpoints`, then read with `getMultipleAccounts` + `jsonParsed` from
-the general endpoints. Validator names are shown only from validator-info
+info are therefore discovered as pubkeys only (zero-length `dataSlice`), then read with `getMultipleAccounts` + `jsonParsed` from
+the general endpoints. Discovery goes through `/api/find-accounts`, because
+Solana's own public endpoints serve it but refuse browsers; `indexedEndpoints` is
+the fallback, and a custom RPC bypasses both. Validator names are shown only from validator-info
 records signed by the validator identity.
 
 Stake activation is calculated client-side from the Stake History sysvar using

@@ -1,27 +1,15 @@
+import { jsonResponse } from './json-response.mjs';
 import { parseSnapshot } from '../../src/modules/validator-stats.js';
 
 // Cache key of the last good answer. Never requested over the network.
 const LAST_KNOWN = 'https://0node.io/api/validator-stats/last-known';
 const WEEK = 7 * 24 * 60 * 60;
 
-// netlify.toml headers do not apply to function responses, so they are set here.
-// The answer is data only: it can never run as a page on our origin.
-const HEADERS = {
-  'Content-Type': 'application/json; charset=utf-8',
-  'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
-  'Cross-Origin-Resource-Policy': 'same-origin',
-  'Referrer-Policy': 'no-referrer',
-  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
-  'X-Content-Type-Options': 'nosniff',
-  'X-Frame-Options': 'DENY',
+const reply = (status, body, cdnCache) => jsonResponse(status, body, {
   // Browsers always ask the CDN; query strings do not create cache entries.
   'Cache-Control': 'public, max-age=0, must-revalidate',
   'Netlify-Vary': 'query=_',
-};
-
-const reply = (status, body, cdnCache) => new Response(JSON.stringify(body), {
-  status,
-  headers: { ...HEADERS, 'Netlify-CDN-Cache-Control': cdnCache },
+  'Netlify-CDN-Cache-Control': cdnCache,
 });
 
 async function remember(cache, snapshot) {

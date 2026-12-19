@@ -40,9 +40,10 @@
       <h2>Summary</h2>
       <p>
         0node is a static, client-side staking interface for the Solana
-        blockchain. Our only server-side code is a relay that passes on our
-        validator's public metrics; it takes no input and keeps nothing
-        about you. We do not operate analytics, do not set cookies, do not
+        blockchain. Our only server-side code is two small relays, described
+        below: one passes on our validator's public metrics, the other looks
+        up which stake accounts belong to the wallet you connect. Neither
+        stores anything about you. We do not operate analytics, do not set cookies, do not
         show ads, and do not sell anything. We cannot identify you and do
         not try to.
       </p>
@@ -86,8 +87,8 @@
       <h2>Data we do not collect</h2>
       <p>
         Because the site has no analytics layer and its only server-side
-        code is the public-metrics relay described below, the following categories of data are never collected, transmitted, or
-        stored by us:
+        code is the two relays described below, the following categories of
+        data are never collected, transmitted, or stored by us:
       </p>
       <ul>
         <li>Names, emails, phone numbers, postal addresses, or any other
@@ -166,8 +167,9 @@
       <h2>Information your browser sends to third parties</h2>
       <p>
         Loading and using the page causes your browser to make HTTPS
-        requests to the following third parties. We never see these
-        requests; they leave your browser directly.
+        requests to the following third parties. Except for the two relays
+        named in this list, we never see these requests; they leave your
+        browser directly.
       </p>
       <ul>
         <li>
@@ -178,6 +180,16 @@
           <code>public.rpc.solanavibestation.com</code> on mainnet, and
           <code>api.testnet.solana.com</code> on testnet.
           A custom RPC, if you set one, replaces this list.
+        </li>
+        <li>
+          <strong>Stake account lookup</strong> — when you connect a wallet on
+          mainnet, its public address is sent to a relay on this site (hosted
+          by Netlify), which asks Solana's public nodes
+          <code>api.mainnet.solana.com</code> and
+          <code>api.mainnet-beta.solana.com</code> which stake accounts it
+          controls. The address travels in the request body; we do not log or
+          store it. The relay never receives keys, signatures or transactions,
+          and it is not used at all if you set a custom RPC.
         </li>
         <li>
           <strong>api.stakewiz.com</strong> — a public Solana validator

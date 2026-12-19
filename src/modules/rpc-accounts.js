@@ -44,6 +44,23 @@ export function validatorInfoDiscoveryConfig(identity) {
   };
 }
 
+export const FIND_ACCOUNTS_URL = '/api/find-accounts';
+
+// Discovery through our Netlify relay (netlify/lib/find-accounts.mjs). Throws on
+// any failure: "could not look" must never be shown as "nothing found".
+export async function findAccountsViaRelay(kind, key, timeoutMs = 12_000) {
+  const response = await fetch(FIND_ACCOUNTS_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind, key }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) throw new Error(`Relay ${response.status}`);
+  const { pubkeys } = await response.json();
+  if (!Array.isArray(pubkeys)) throw new Error('Relay returned no list');
+  return pubkeys.filter(isValidPubkey);
+}
+
 export function chunk(items, size = MULTIPLE_ACCOUNTS_LIMIT) {
   const batches = [];
   for (let i = 0; i < items.length; i += size) batches.push(items.slice(i, i + size));

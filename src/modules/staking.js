@@ -38,6 +38,7 @@ import {
   CONFIG_PROGRAM,
   STAKE_AUTHORITY_OFFSETS,
   chunk,
+  findAccountsViaRelay,
   hasParsedData,
   isRateLimitError,
   isTransportError,
@@ -81,8 +82,10 @@ const NETWORKS = {
       'https://solana.api.pocket.network',
       'https://public.rpc.solanavibestation.com',
     ],
-    // getProgramAccounts needs an account index. Of the free endpoints only
-    // Solana Vibe Station still serves it (raw base64 only, ~3 requests/s).
+    // getProgramAccounts needs an account index. Solana's own public endpoints
+    // serve it but refuse browsers, so our relay asks them. Solana Vibe Station
+    // (raw base64 only, ~3 requests/s) is the fallback when the relay fails.
+    relay: true,
     indexedEndpoints: ['https://public.rpc.solanavibestation.com'],
     validator: VALIDATOR_VOTE_ACCOUNT,
     explorerUrl: (type, id) => `https://solscan.io/${type}/${id}`,
@@ -224,10 +227,12 @@ async function fetchValidatorMetaOnChain(voteAddress) {
     const identity = voteAcc?.value?.data?.parsed?.info?.nodePubkey;
     if (!isValidPubkey(identity)) return null;
 
-    const found = await withIndexedRpc(client => client
-      .getProgramAccounts(address(CONFIG_PROGRAM), validatorInfoDiscoveryConfig(identity))
-      .send());
-    const infoPubkeys = found.map(acc => acc.pubkey).filter(isValidPubkey);
+    const infoPubkeys = await discoverAccounts('validator-info', identity, async () => {
+      const found = await withIndexedRpc(client => client
+        .getProgramAccounts(address(CONFIG_PROGRAM), validatorInfoDiscoveryConfig(identity))
+        .send());
+      return found.map(acc => acc.pubkey).filter(isValidPubkey);
+    });
     // A spoofed record may not parse; skip it rather than fail the lookup.
     const accounts = await fetchParsedAccounts(infoPubkeys, { requireParsed: false });
     const cd = selectValidatorInfo(accounts, identity);
@@ -457,6 +462,19 @@ async function withRpcFallback(request, options) {
 // getProgramAccounts goes only to endpoints that keep an account index.
 async function withIndexedRpc(request) {
   return (await tryEndpoints(getIndexedEndpoints(), request)).result;
+}
+
+// A custom RPC replaces every default provider, our relay included: the visitor
+// chose who sees their queries.
+async function discoverAccounts(kind, key, askRpc) {
+  if (!customRpcUrl && NETWORKS[currentNetwork].relay) {
+    try {
+      return await findAccountsViaRelay(kind, key);
+    } catch (err) {
+      console.warn('Account relay failed, asking the indexed RPC directly:', err?.message);
+    }
+  }
+  return askRpc();
 }
 
 // Parsed account data in batches, from whichever general endpoint returns
@@ -1002,7 +1020,11 @@ async function stakeSOL(amountSOL) {
 
 // Stake accounts where the wallet is the staker or the withdrawer. Both
 // queries must answer: a partial list would silently hide stakes.
-async function discoverStakePubkeys(walletBase58) {
+function discoverStakePubkeys(walletBase58) {
+  return discoverAccounts('stake-accounts', walletBase58, () => discoverStakePubkeysByRpc(walletBase58));
+}
+
+async function discoverStakePubkeysByRpc(walletBase58) {
   const results = await Promise.all(STAKE_AUTHORITY_OFFSETS.map(offset => withIndexedRpc(client => client
     .getProgramAccounts(STAKE_PROGRAM_ADDRESS, stakeDiscoveryConfig(offset, walletBase58))
     .send())));
