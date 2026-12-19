@@ -1,3 +1,4 @@
+import { restingFetch } from './rests.js';
 import { isValidPubkey } from './stake-utils.js';
 
 // ============================================
@@ -44,25 +45,6 @@ export function validatorInfoDiscoveryConfig(identity) {
   };
 }
 
-// Retry-After in ms: whole seconds or an HTTP date. null when absent or unusable.
-export function parseRetryAfter(header, now = Date.now()) {
-  const text = header?.trim();
-  if (!text) return null;
-  const ms = /^\d+(\.\d+)?$/.test(text) ? Number(text) * 1000 : Date.parse(text) - now;
-  return Number.isFinite(ms) ? Math.max(0, ms) : null;
-}
-
-// Who asked to be left alone and until when. A deadline can only move forward, so
-// parallel answers may arrive in any order. Both methods are synchronous: do not
-// put an await between reading a deadline and acting on it.
-export function createRests(now = Date.now) {
-  const until = new Map();
-  return {
-    extend(key, ms) { until.set(key, Math.max(until.get(key) ?? 0, now() + ms)); },
-    left(key) { return Math.max(0, (until.get(key) ?? 0) - now()); },
-  };
-}
-
 // Dropping malformed entries could turn a broken answer into "no accounts", so
 // one bad entry rejects the whole list.
 export function requirePubkeys(pubkeys) {
@@ -74,18 +56,14 @@ export const FIND_ACCOUNTS_URL = '/api/find-accounts';
 
 // Discovery through our Netlify relay (netlify/lib/find-accounts.mjs). Throws on
 // any failure: "could not look" must never be shown as "nothing found".
-export async function findAccountsViaRelay(kind, key, timeoutMs = 12_000) {
-  const response = await fetch(FIND_ACCOUNTS_URL, {
+export async function findAccountsViaRelay(kind, key, rests, timeoutMs = 12_000) {
+  const response = await restingFetch(FIND_ACCOUNTS_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ kind, key }),
     signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!response.ok) {
-    throw Object.assign(new Error(`Relay ${response.status}`), {
-      retryAfterMs: parseRetryAfter(response.headers.get('retry-after')) ?? 0,
-    });
-  }
+  }, rests);
+  if (!response.ok) throw new Error(`Relay ${response.status}`);
   return requirePubkeys((await response.json())?.pubkeys);
 }
 
@@ -97,26 +75,6 @@ export function chunk(items, size = MULTIPLE_ACCOUNTS_LIMIT) {
 
 export function isRateLimitError(err) {
   return err?.context?.statusCode === 429;
-}
-
-// Wraps a kit transport so that no request leaves before the endpoint's Retry-After
-// is over. Until then callers get the refusal it already gave, so to them it looks
-// exactly like asking and being refused again.
-export function restingTransport(url, send, rests) {
-  let refusal = null;
-  return async (request) => {
-    if (refusal && rests.left(url) > 0) throw refusal;
-    try {
-      return await send(request);
-    } catch (err) {
-      const restMs = isRateLimitError(err) ? parseRetryAfter(err.context.headers?.get?.('retry-after')) : null;
-      if (restMs) {
-        rests.extend(url, restMs);
-        refusal = err;
-      }
-      throw err;
-    }
-  };
 }
 
 // The provider never took the request: an HTTP error status or a network

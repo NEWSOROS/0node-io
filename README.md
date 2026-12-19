@@ -37,6 +37,7 @@ cache invariants.
 - `src/modules/stake-instructions.js` — tested Solana Stake/System instruction builders.
 - `src/modules/stake-utils.js` — pure authority/state/merge validation used by tests.
 - `src/modules/rpc-accounts.js` — account discovery queries, parsed-record filtering, and signed validator-info selection.
+- `src/modules/rests.js` — Retry-After for every outgoing request of the page and the functions.
 - `src/modules/tx-utils.js` — user-facing transaction error messages (by kit error code) and the blockhash a wallet actually signed.
 - `src/modules/validator.js` — metrics on the page: cache, error states, numbers and gauges (`gauge.js`).
 - `src/modules/validator-stats.js` — metric sources and validation, shared with the relay.

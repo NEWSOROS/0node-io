@@ -2,18 +2,17 @@ import {
   CONFIG_PROGRAM,
   STAKE_AUTHORITY_OFFSETS,
   STAKE_PROGRAM,
-  createRests,
-  parseRetryAfter,
   requirePubkeys,
   stakeDiscoveryConfig,
   validatorInfoDiscoveryConfig,
 } from '../../src/modules/rpc-accounts.js';
+import { createRests, restingFetch } from '../../src/modules/rests.js';
 import { isValidPubkey } from '../../src/modules/stake-utils.js';
 import { jsonResponse } from './json-response.mjs';
 
 // Solana's own public endpoints. They still serve indexed queries but answer 403
 // to any browser Origin, and allow about 5 such queries per 10 s from one address.
-// After a 429 they must be left alone: measured 2026-12-19, asking again during
+// After a refusal they must be left alone: measured 2026-12-19, asking again during
 // the Retry-After period keeps the limit on for as long as one keeps asking.
 const UPSTREAMS = ['https://api.mainnet.solana.com', 'https://api.mainnet-beta.solana.com'];
 const ATTEMPT_TIMEOUT_MS = 4_000;
@@ -26,8 +25,8 @@ const QUERIES = {
   'validator-info': identity => [[CONFIG_PROGRAM, validatorInfoDiscoveryConfig(identity)]],
 };
 
-async function askOne(url, [program, config], now, onRefused) {
-  const response = await fetch(url, {
+async function askOne(url, [program, config], rests) {
+  const response = await restingFetch(url, {
     method: 'POST',
     redirect: 'error',
     headers: { 'Content-Type': 'application/json' },
@@ -36,12 +35,7 @@ async function askOne(url, [program, config], now, onRefused) {
       (_, value) => (typeof value === 'bigint' ? Number(value) : value),
     ),
     signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
-  });
-  if (response.status === 429) {
-    // First thing after the answer: parallel queries look at the deadline right away.
-    onRefused(parseRetryAfter(response.headers.get('retry-after'), now()) || DEFAULT_REST_MS);
-    throw new Error('HTTP 429');
-  }
+  }, rests, DEFAULT_REST_MS);
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const { result, error } = await response.json();
   if (!Array.isArray(result)) throw new Error(`RPC error ${Number(error?.code) || 'without a result'}`);
@@ -68,7 +62,7 @@ export function createAsker(now = Date.now) {
       // could be refused in between.
       if (rests.left(url) > 0) continue;
       try {
-        return await askOne(url, query, now, ms => rests.extend(url, ms));
+        return await askOne(url, query, rests);
       } catch (err) {
         lastError = err;
       }

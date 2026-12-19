@@ -37,12 +37,11 @@ import {
 } from './stake-utils.js';
 import {
   CONFIG_PROGRAM,
+  FIND_ACCOUNTS_URL,
   STAKE_AUTHORITY_OFFSETS,
   chunk,
-  createRests,
   findAccountsViaRelay,
   requirePubkeys,
-  restingTransport,
   hasParsedData,
   isRateLimitError,
   isTransportError,
@@ -51,6 +50,7 @@ import {
   toStakeRecords,
   validatorInfoDiscoveryConfig,
 } from './rpc-accounts.js';
+import { createRests, restingTransport } from './rests.js';
 import { showEpoch } from './epoch-card.js';
 import { TX_MESSAGES, describeTxError, readSignedBlockhash } from './tx-utils.js';
 import {
@@ -422,7 +422,8 @@ async function tryEndpoints(urls, request, { shouldFallback = () => true } = {})
         console.warn(`RPC ${urls[index]} failed:`, status ? `HTTP ${status}` : err?.message);
       }
     }
-    const waitMs = Math.max(1000 * (round + 1), ...urls.map(url => endpointRests.left(url)));
+    // Until the first endpoint is free again; the others are guarded by their rests.
+    const waitMs = Math.max(1000 * (round + 1), Math.min(...urls.map(url => endpointRests.left(url))));
     if (!rateLimited || round === RPC_ATTEMPT_ROUNDS - 1 || waitMs > RPC_MAX_WAIT_MS) break;
     await new Promise(r => setTimeout(r, waitMs));
   }
@@ -449,7 +450,7 @@ async function withIndexedRpc(request) {
 const RELAY_ATTEMPTS = 3;
 const RELAY_MAX_WAIT_MS = 30_000; // longer than this: say so and leave it to the visitor
 const relayRests = createRests(); // the relay may ask not to be called for a while
-const relayRestLeft = () => relayRests.left('relay');
+const relayRestLeft = () => relayRests.left(FIND_ACCOUNTS_URL);
 
 // Finds accounts through our relay, then through the indexed RPC. When Solana's
 // nodes are over their limit the relay says how long to wait; with `onWait` we do
@@ -462,10 +463,9 @@ async function discoverAccounts(kind, key, askRpc, { onWait, isStale = () => fal
     // Refresh and Retry clicks come here too: they do not shorten the rest either.
     if (relayRestLeft() === 0) {
       try {
-        return await findAccountsViaRelay(kind, key);
+        return await findAccountsViaRelay(kind, key, relayRests);
       } catch (err) {
         console.warn('Account relay failed, asking the indexed RPC directly:', err?.message);
-        relayRests.extend('relay', err?.retryAfterMs ?? 0);
       }
       if (isStale()) throw new Error('Superseded by a newer request');
     }

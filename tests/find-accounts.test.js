@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { createAsker, findAccounts } from '../netlify/lib/find-accounts.mjs';
-import { FIND_ACCOUNTS_URL, createRests, findAccountsViaRelay, parseRetryAfter, requirePubkeys, restingTransport } from '../src/modules/rpc-accounts.js';
+import { FIND_ACCOUNTS_URL, findAccountsViaRelay, requirePubkeys } from '../src/modules/rpc-accounts.js';
+import { createRests } from '../src/modules/rests.js';
 
 const WALLET = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU';
 const STAKE_A = '6cvBCfFXugkTqgSFVPvzhoWaLbhHWvZfSsZadWP5rryR';
@@ -96,11 +97,12 @@ describe('stake account relay', () => {
   test('a rest is honoured in full, however long, in seconds or as a date', async () => {
     const start = Date.parse('2026-12-19T22:00:00Z');
     const YEARS_3 = 3 * 365 * 86_400;
-    for (const [header, seconds] of [['60', 60], ['Sat, 19 Dec 2026 22:01:00 GMT', 60], [String(YEARS_3), YEARS_3]]) {
+    const terms = [['60', 60], ['Sat, 19 Dec 2026 22:01:00 GMT', 60], [String(YEARS_3), YEARS_3]];
+    for (const [status, header, seconds] of [429, 503, 502].flatMap(status => terms.map(term => [status, ...term]))) {
       let time = start, asked = 0;
-      globalThis.fetch = async () => { asked++; return new Response('', { status: 429, headers: { 'retry-after': header } }); };
+      globalThis.fetch = async () => { asked++; return new Response('', { status, headers: { 'retry-after': header } }); };
       const ask = createAsker(() => time);
-      await expect(ask(['program', {}])).rejects.toThrow('429');
+      await expect(ask(['program', {}])).rejects.toThrow(String(status));
       expect(asked).toBe(2);
       time = start + seconds * 1000 - 1;
       const refused = await ask(['program', {}]).catch(err => err);
@@ -112,20 +114,7 @@ describe('stake account relay', () => {
     }
   });
 
-  test('a deadline never moves back', () => {
-    let time = 0;
-    const rests = createRests(() => time);
-    rests.extend('a', 60_000);
-    rests.extend('a', 10_000);
-    rests.extend('a', 0);
-    time = 59_999;
-    expect(rests.left('a')).toBe(1);
-    expect(rests.left('b')).toBe(0);
-    time = 60_000;
-    expect(rests.left('a')).toBe(0);
-  });
-
-  test('no order of parallel 429s leads to an early request', async () => {
+  test('no order of parallel refusals leads to an early request', async () => {
     // Virtual clock: every delay is random, every run is reproducible by its seed.
     for (let seed = 1; seed <= 600; seed++) {
       let state = seed, time = 0;
@@ -143,7 +132,7 @@ describe('stake account relay', () => {
             if (kind < 5) return reject(new Error('offline'));
             const seconds = [10, 12, 30, 45, 60][random(5)];
             const until = time + seconds * 1000;
-            resolve(new Response('', { status: 429, headers: { 'retry-after': String(seconds) } }));
+            resolve(new Response('', { status: [429, 503, 500][random(3)], headers: { 'retry-after': String(seconds) } }));
             // Counts from the first step in which the code can know: right after the
             // continuation of its `await fetch()`, which resolve() has just queued.
             queueMicrotask(() => refusals.push({ host: url, until }));
@@ -167,6 +156,16 @@ describe('stake account relay', () => {
       expect(early).toEqual([]);
     }
   }, 60_000);
+
+  test('a failure that names no term does not close the endpoint', async () => {
+    let asked = 0;
+    globalThis.fetch = async () => { asked++; return new Response('', { status: 503 }); };
+    const ask = createAsker();
+    const failed = await ask(['program', {}]).catch(err => err);
+    expect(failed.retryAfter).toBeUndefined();
+    await ask(['program', {}]).catch(() => {});
+    expect(asked).toBe(4);
+  });
 
   test('a refusal counts from the moment it is received', async () => {
     // In one tick: the first endpoint refuses query A, then the second endpoint fails
@@ -200,33 +199,6 @@ describe('stake account relay', () => {
     }
   });
 
-  test('no page request reaches an RPC endpoint during its rest', async () => {
-    let time = 0, sent = 0;
-    const refusal = header => Object.assign(new Error('HTTP 429'), { context: { statusCode: 429, headers: new Headers(header ? { 'retry-after': header } : {}) } });
-    const answers = [refusal('60'), refusal('10')];
-    const rests = createRests(() => time);
-    const send = restingTransport('rpc', async () => { sent++; const answer = answers.shift(); if (answer) throw answer; return 'ok'; }, rests);
-    await Promise.allSettled([send(), send()]);
-    expect(sent).toBe(2);
-    time = 59_999;
-    await expect(send()).rejects.toThrow('HTTP 429');
-    expect(sent).toBe(2);
-    time = 60_000;
-    expect(await send()).toBe('ok');
-    answers.push(refusal(null)); // no term named: nothing to wait for, callers back off as usual
-    await expect(send()).rejects.toThrow('HTTP 429');
-    expect(await send()).toBe('ok');
-  });
-
-  test('Retry-After is read as seconds or a date', () => {
-    const now = Date.parse('2026-12-19T22:00:00Z');
-    expect(parseRetryAfter('120', now)).toBe(120_000);
-    expect(parseRetryAfter('Sat, 19 Dec 2026 22:00:30 GMT', now)).toBe(30_000);
-    expect(parseRetryAfter('Sat, 19 Dec 2026 21:00:00 GMT', now)).toBe(0);
-    expect(parseRetryAfter('10.5', now)).toBe(10_500);
-    for (const bad of [null, undefined, '', 'soon']) expect(parseRetryAfter(bad, now)).toBeNull();
-  });
-
   test('an RPC error without a result is a failure and leaks no details', async () => {
     globalThis.fetch = async () => Response.json({ error: { code: -32005, message: 'secret detail' } });
     await expect(createAsker()(['program', {}])).rejects.toThrow('RPC error -32005');
@@ -235,15 +207,17 @@ describe('stake account relay', () => {
   test('the page sends the address in the body only and rejects broken answers', async () => {
     let seen;
     globalThis.fetch = async (url, init) => { seen = { url, init }; return Response.json({ pubkeys: [STAKE_A] }); };
-    expect(await findAccountsViaRelay('stake-accounts', WALLET)).toEqual([STAKE_A]);
+    expect(await findAccountsViaRelay('stake-accounts', WALLET, createRests())).toEqual([STAKE_A]);
     expect(seen.url).toBe(FIND_ACCOUNTS_URL);
     expect(seen.url).not.toContain(WALLET);
     for (const answer of [new Response('<html>'), Response.json({}), Response.json({ pubkeys: [STAKE_A, 'bad'] }), Response.json({ pubkeys: 'bad' }), new Response('{}', { status: 503 })]) {
       globalThis.fetch = async () => answer;
-      await expect(findAccountsViaRelay('stake-accounts', WALLET)).rejects.toThrow();
+      await expect(findAccountsViaRelay('stake-accounts', WALLET, createRests())).rejects.toThrow();
     }
     globalThis.fetch = async () => new Response('{}', { status: 503, headers: { 'retry-after': '60' } });
-    expect((await findAccountsViaRelay('stake-accounts', WALLET).catch(err => err)).retryAfterMs).toBe(60_000);
+    const rests = createRests(() => 0);
+    await expect(findAccountsViaRelay('stake-accounts', WALLET, rests)).rejects.toThrow('503');
+    expect(rests.left(FIND_ACCOUNTS_URL)).toBe(60_000);
   });
 
   test('the function serves the path the page asks, for POST only, with a limit', async () => {

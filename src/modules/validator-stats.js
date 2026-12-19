@@ -5,6 +5,8 @@
 // We query by vote account (6cvBCfFX...rryR). The identity pubkey
 // (6NDen7aDi...Q5Pg) is only for node-level infra tools.
 
+import { createRests, restingFetch } from './rests.js';
+
 const VOTE_ACCOUNT = '6cvBCfFXugkTqgSFVPvzhoWaLbhHWvZfSsZadWP5rryR';
 const STAKEWIZ_URL = `https://api.stakewiz.com/validator/${VOTE_ACCOUNT}`;
 
@@ -43,15 +45,17 @@ export function normalizeValidatorStats(raw) {
   return normalized;
 }
 
-export async function fetchStakewiz(timeoutMs = 6_000) {
-  const response = await fetch(STAKEWIZ_URL, { signal: AbortSignal.timeout(timeoutMs) });
+const ownRests = createRests();
+
+export async function fetchStakewiz(timeoutMs = 6_000, rests = ownRests) {
+  const response = await restingFetch(STAKEWIZ_URL, { signal: AbortSignal.timeout(timeoutMs) }, rests);
   if (!response.ok) throw new Error(`Stakewiz ${response.status}`);
   return normalizeValidatorStats(await response.json());
 }
 
 // The relay answers { data, ts }: the numbers and when Stakewiz gave them.
-export async function fetchRelay(timeoutMs = 8_000) {
-  const response = await fetch(RELAY_URL, { signal: AbortSignal.timeout(timeoutMs) });
+export async function fetchRelay(timeoutMs = 8_000, rests = ownRests) {
+  const response = await restingFetch(RELAY_URL, { signal: AbortSignal.timeout(timeoutMs) }, rests);
   if (!response.ok) throw new Error(`Relay ${response.status}`);
   return parseSnapshot(await response.json());
 }

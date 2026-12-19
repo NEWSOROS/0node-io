@@ -44,6 +44,13 @@ describe('production configuration', () => {
     expect(staking).toContain('restingTransport(url, createDefaultRpcTransport({ url }), endpointRests)');
   });
 
+  test('nothing is requested past the Retry-After guard', () => {
+    const files = ['src/main.js', 'public/theme.js', ...['src/modules', 'netlify/lib', 'netlify/functions'].flatMap(dir => readdirSync(dir).map(name => `${dir}/${name}`))];
+    const bare = files.filter(file => /(?<![\w.])fetch\(|XMLHttpRequest|sendBeacon|new (?:WebSocket|EventSource)\b/.test(read(file).replace(/^\s*\/\/.*$/gm, '')));
+    expect(files.length).toBeGreaterThan(12);
+    expect(bare).toEqual(['src/modules/rests.js']);
+  });
+
   test('getProgramAccounts never relies on jsonParsed output', () => {
     // The free indexed RPCs answer getProgramAccounts with raw base64 only.
     const staking = readFileSync('src/modules/staking.js', 'utf8');
