@@ -38,6 +38,7 @@ import {
   CONFIG_PROGRAM,
   STAKE_AUTHORITY_OFFSETS,
   chunk,
+  createRests,
   findAccountsViaRelay,
   parseRetryAfter,
   requirePubkeys,
@@ -391,14 +392,14 @@ async function findWorkingRpc() {
 // go round again.
 const RPC_ATTEMPT_ROUNDS = 3;
 const RPC_MAX_WAIT_MS = 10_000;
-const endpointReadyAt = new Map(); // url → when its Retry-After ends, if it named one
+const endpointRests = createRests(); // endpoints that named a Retry-After
 
 async function tryEndpoints(urls, request, { shouldFallback = () => true } = {}) {
   let lastError = null;
   for (let round = 0; round < RPC_ATTEMPT_ROUNDS; round++) {
     let rateLimited = false;
     for (let index = 0; index < urls.length; index++) {
-      if (Date.now() < (endpointReadyAt.get(urls[index]) ?? 0)) {
+      if (endpointRests.left(urls[index]) > 0) {
         rateLimited = true;
         continue;
       }
@@ -410,15 +411,13 @@ async function tryEndpoints(urls, request, { shouldFallback = () => true } = {})
         lastError = err;
         if (isRateLimitError(err)) {
           rateLimited = true;
-          const restMs = parseRetryAfter(err.context.headers?.get?.('retry-after')) ?? 0;
-          endpointReadyAt.set(urls[index], Date.now() + restMs);
+          endpointRests.extend(urls[index], parseRetryAfter(err.context.headers?.get?.('retry-after')) ?? 0);
         }
         const status = err?.context?.statusCode;
         console.warn(`RPC ${urls[index]} failed:`, status ? `HTTP ${status}` : err?.message);
       }
     }
-    const restMs = Math.max(...urls.map(url => (endpointReadyAt.get(url) ?? 0) - Date.now()));
-    const waitMs = Math.max(1000 * (round + 1), restMs);
+    const waitMs = Math.max(1000 * (round + 1), ...urls.map(url => endpointRests.left(url)));
     if (!rateLimited || round === RPC_ATTEMPT_ROUNDS - 1 || waitMs > RPC_MAX_WAIT_MS) break;
     await new Promise(r => setTimeout(r, waitMs));
   }
@@ -444,7 +443,8 @@ async function withIndexedRpc(request) {
 
 const RELAY_ATTEMPTS = 3;
 const RELAY_MAX_WAIT_MS = 30_000; // longer than this: say so and leave it to the visitor
-let relayReadyAt = 0; // the relay asked not to be called before this time
+const relayRests = createRests(); // the relay may ask not to be called for a while
+const relayRestLeft = () => relayRests.left('relay');
 
 // Finds accounts through our relay, then through the indexed RPC. When Solana's
 // nodes are over their limit the relay says how long to wait; with `onWait` we do
@@ -455,22 +455,22 @@ async function discoverAccounts(kind, key, askRpc, { onWait, isStale = () => fal
   if (customRpcUrl || !NETWORKS[currentNetwork].relay) return askRpc();
   for (let attempt = 1; ; attempt++) {
     // Refresh and Retry clicks come here too: they do not shorten the rest either.
-    if (Date.now() >= relayReadyAt) {
+    if (relayRestLeft() === 0) {
       try {
         return await findAccountsViaRelay(kind, key);
       } catch (err) {
         console.warn('Account relay failed, asking the indexed RPC directly:', err?.message);
-        if (err?.retryAfterMs) relayReadyAt = Math.max(relayReadyAt, Date.now() + err.retryAfterMs);
+        relayRests.extend('relay', err?.retryAfterMs ?? 0);
       }
       if (isStale()) throw new Error('Superseded by a newer request');
     }
-    const resting = Date.now() < relayReadyAt; // otherwise the relay failed for another reason
+    const resting = relayRestLeft() > 0; // otherwise the relay failed for another reason
     try {
       return await askRpc();
     } catch (err) {
-      if (!onWait || !resting || attempt === RELAY_ATTEMPTS || relayReadyAt - Date.now() > RELAY_MAX_WAIT_MS) throw err;
+      if (!onWait || !resting || attempt === RELAY_ATTEMPTS || relayRestLeft() > RELAY_MAX_WAIT_MS) throw err;
     }
-    const waitMs = Math.max(0, relayReadyAt - Date.now());
+    const waitMs = relayRestLeft();
     onWait(waitMs);
     await new Promise(resolve => setTimeout(resolve, waitMs));
     if (isStale()) throw new Error('Superseded by a newer request');
@@ -1066,7 +1066,7 @@ async function loadStakeAccountsFor(wallet, seq) {
   } catch (err) {
     if (isStale()) return;
     console.error('Failed to load stake accounts:', err);
-    const busyMs = relayReadyAt - Date.now();
+    const busyMs = relayRestLeft();
     const reason = busyMs > 0 ? `Solana nodes are busy, try again in ${Math.ceil(busyMs / 1000)} s.` : 'Failed to load stakes.';
     stakesList.innerHTML = `<p class="stakes-empty">${reason} <span class="stakes-retry" id="retry-stakes">⟳ Retry</span></p>`;
     $('retry-stakes')?.addEventListener('click', loadStakeAccounts);

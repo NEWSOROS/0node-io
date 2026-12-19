@@ -2,6 +2,7 @@ import {
   CONFIG_PROGRAM,
   STAKE_AUTHORITY_OFFSETS,
   STAKE_PROGRAM,
+  createRests,
   parseRetryAfter,
   requirePubkeys,
   stakeDiscoveryConfig,
@@ -37,7 +38,7 @@ async function askOne(url, [program, config], now) {
     signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
   });
   if (response.status === 429) {
-    const restMs = parseRetryAfter(response.headers.get('retry-after'), now) || DEFAULT_REST_MS;
+    const restMs = parseRetryAfter(response.headers.get('retry-after'), now()) || DEFAULT_REST_MS;
     throw Object.assign(new Error('HTTP 429'), { restMs });
   }
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -47,23 +48,34 @@ async function askOne(url, [program, config], now) {
 }
 
 // Rest times shared by all function instances in the region (Netlify Cache API).
-// Holds an endpoint name and a time, nothing about visitors. If the cache fails,
-// the instance still has its own memory.
-const restKey = url => `https://0node.io/api/find-accounts/rest/${new URL(url).host}`;
-export const sharedRest = openCache => ({
-  async get(url) {
+// Holds an endpoint name and a time, nothing about visitors.
+//
+// The cache has no compare-and-set: a shorter rest written to the same entry would
+// replace a longer one. So every length has its own entry, rounded up, and an
+// endpoint rests while any of them exists. Writing the same entry again only
+// restarts its life, which is never too short. The extra second covers delivery.
+const REST_LENGTHS_S = [10, 30, 60, 300, 3_600, 86_400, 604_800];
+const restKey = (url, length) => `https://0node.io/api/find-accounts/rest/${new URL(url).host}/${length}`;
+
+export const sharedRest = (openCache, now = Date.now) => ({
+  async left(url) {
     try {
-      const saved = await (await openCache())?.match(restKey(url));
-      return saved ? Number(await saved.text()) || 0 : 0;
+      const cache = await openCache();
+      if (!cache) return 0;
+      const found = await Promise.all(REST_LENGTHS_S.map(async length => {
+        const saved = await cache.match(restKey(url, length));
+        return saved ? Math.max(1, Number(await saved.text()) - now() || 0) : 0;
+      }));
+      return Math.max(...found);
     } catch {
-      return 0;
+      return 0; // the instance still has its own memory
     }
   },
-  async set(url, until, now) {
+  async extend(url, ms) {
+    const length = REST_LENGTHS_S.find(seconds => seconds * 1000 >= ms) ?? REST_LENGTHS_S.at(-1);
     try {
-      const seconds = Math.max(1, Math.ceil((until - now) / 1000));
-      await (await openCache())?.put(restKey(url), new Response(String(until), {
-        headers: { 'Content-Type': 'text/plain', 'Cache-Control': `public, s-maxage=${seconds}` },
+      await (await openCache())?.put(restKey(url, length), new Response(String(now() + (length + 1) * 1000), {
+        headers: { 'Content-Type': 'text/plain', 'Cache-Control': `public, s-maxage=${length + 1}` },
       }));
     } catch { /* own memory is enough for this instance */ }
   },
@@ -72,26 +84,27 @@ export const sharedRest = openCache => ({
 // Each endpoint at most once, skipping those that asked for a rest. Query 0 starts
 // at the first endpoint and query 1 at the second, so one lookup costs each of them
 // one query.
-export function createAsker({ now = Date.now, shared = { get: async () => 0, set: async () => {} } } = {}) {
-  const own = new Map();
-  const restUntil = async url => Math.max(own.get(url) ?? 0, await shared.get(url));
+export function createAsker({ now = Date.now, shared = { left: async () => 0, extend: async () => {} } } = {}) {
+  const own = createRests(now);
 
   return async function ask(query, start = 0) {
     let lastError = new Error('Both endpoints are over their limit');
     for (let i = 0; i < UPSTREAMS.length; i++) {
       const url = UPSTREAMS[(start + i) % UPSTREAMS.length];
-      if (await restUntil(url) > now()) continue;
+      const restElsewhere = await shared.left(url);
+      // Nothing may be awaited between this check and the request: a parallel query
+      // could be refused in between.
+      if (restElsewhere > 0 || own.left(url) > 0) continue;
       try {
-        return await askOne(url, query, now());
+        return await askOne(url, query, now);
       } catch (err) {
         lastError = err;
         if (!err.restMs) continue;
-        const until = Math.max(await restUntil(url), now() + err.restMs); // never shorten a rest
-        own.set(url, until);
-        await shared.set(url, until, now());
+        own.extend(url, err.restMs);
+        await shared.extend(url, err.restMs);
       }
     }
-    const rests = (await Promise.all(UPSTREAMS.map(restUntil))).map(until => until - now()).filter(ms => ms > 0);
+    const rests = (await Promise.all(UPSTREAMS.map(async url => Math.max(await shared.left(url), own.left(url))))).filter(ms => ms > 0);
     if (rests.length > 0) lastError.retryAfter = Math.ceil(Math.min(...rests) / 1000);
     throw lastError;
   };

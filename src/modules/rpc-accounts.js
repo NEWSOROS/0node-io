@@ -52,6 +52,17 @@ export function parseRetryAfter(header, now = Date.now()) {
   return Number.isFinite(ms) ? Math.max(0, ms) : null;
 }
 
+// Who asked to be left alone and until when. A deadline can only move forward, so
+// parallel answers may arrive in any order. Both methods are synchronous: do not
+// put an await between reading a deadline and acting on it.
+export function createRests(now = Date.now) {
+  const until = new Map();
+  return {
+    extend(key, ms) { until.set(key, Math.max(until.get(key) ?? 0, now() + ms)); },
+    left(key) { return Math.max(0, (until.get(key) ?? 0) - now()); },
+  };
+}
+
 // Dropping malformed entries could turn a broken answer into "no accounts", so
 // one bad entry rejects the whole list.
 export function requirePubkeys(pubkeys) {
