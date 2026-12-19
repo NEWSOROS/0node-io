@@ -46,7 +46,8 @@ cache invariants.
 - `public/theme.js`, `public/pages.css` — light/dark switch for every page; styles of the secondary pages.
 - `netlify/functions/find-accounts.mjs`, `netlify/lib/find-accounts.mjs` — `POST /api/find-accounts`: same-origin only, two fixed queries, rate limited, never logs the address.
 - `netlify.toml` — build command, redirects, CSP, and cache headers.
-- `public/sw.js` — same-origin offline shell and asset cache.
+- `public/sw.js` — same-origin offline shell and asset cache. It answers from the cache first, so a changed logo needs a new `?v=` in every page, or returning visitors see the old one.
+- `public/logo.png` — also the icon published on-chain for explorers: keep this exact address.
 
 Free public RPCs differ in what they serve: the endpoint that still answers
 `getProgramAccounts` returns raw base64 only and throttles bursts, while the

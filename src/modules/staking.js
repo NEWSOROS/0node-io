@@ -173,13 +173,13 @@ function persistPendingRedelegations() {
 }
 
 // --- Validator metadata cache ---
-// Keyed by vote pubkey. Each entry: { name, website, iconUrl, iconDataUrl, ts }.
-// Fetched from Stakewiz once per validator and persisted to localStorage so
-// the second visit needs zero third-party requests for names/icons.
+// Keyed by vote pubkey. Each entry: { name, ts }. Read from the chain once per
+// validator and persisted to localStorage. Our own validator is not looked up:
+// its name and logo ship with the page.
+const OWN_VALIDATOR = { name: '0node', icon: '/logo.svg?v=2' };
 const VALIDATOR_META_KEY = '0node-validator-meta';
 const VALIDATOR_META_TTL = 7 * 24 * 60 * 60 * 1000; // 7 days for found
 const VALIDATOR_META_MISS_TTL = 60 * 60 * 1000; // 1 hour for unpublished
-const VALIDATOR_ICON_MAX_BYTES = 200_000; // skip oversize images
 let validatorMetaCache = (() => {
   try { return JSON.parse(localStorage.getItem(VALIDATOR_META_KEY) || '{}'); }
   catch { return {}; }
@@ -196,27 +196,10 @@ function persistValidatorMetaCache() {
   }
 }
 
-async function fetchImageAsDataUrl(url) {
-  try {
-    const resp = await fetch(url, { mode: 'cors' });
-    if (!resp.ok) return null;
-    const blob = await resp.blob();
-    if (blob.size > VALIDATOR_ICON_MAX_BYTES) return null;
-    if (!blob.type.startsWith('image/')) return null;
-    return await new Promise(resolve => {
-      const reader = new FileReader();
-      reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
-      reader.onerror = () => resolve(null);
-      reader.readAsDataURL(blob);
-    });
-  } catch { return null; }
-}
-
-// Pull name/website/iconUrl directly from on-chain validator-info (Solana
-// Config program). This is what `solana validator-info publish` writes,
-// signed by the validator's identity keypair — no third-party indexer
-// involved. We still load the actual icon image from the validator's own
-// declared iconUrl (their CDN/domain), but that's the canonical source.
+// Read the name from on-chain validator-info (Solana Config program). This is
+// what `solana validator-info publish` writes, signed by the validator's
+// identity keypair — no third-party indexer involved. Third-party icons are never
+// loaded: the request alone would leak the visitor's IP to the validator's server.
 async function fetchValidatorMetaOnChain(voteAddress) {
   try {
     // Vote → identity: read the vote account directly. Much lighter than
@@ -239,27 +222,7 @@ async function fetchValidatorMetaOnChain(voteAddress) {
 
     // Validator hasn't published (signed) info on-chain — cache a short-TTL
     // miss so we don't refetch on every render but do retry later.
-    if (!cd) return { name: null, website: null, iconUrl: null, iconDataUrl: null, ts: Date.now() };
-
-    // Only load+display icons for our own validator. Every other validator
-    // is third-party — even though we'd render the image safely, the GET to
-    // their iconUrl leaks the visitor's IP and Origin to their server, which
-    // doubles as a privacy and a (very minor) attack surface. Names stay
-    // visible because they're already escaped at render time.
-    const ourValidator = NETWORKS[currentNetwork]?.validator;
-    const isOurValidator = voteAddress === ourValidator;
-    const rawIcon = isSafeHttpsUrl(cd.iconUrl) ? cd.iconUrl : null;
-    const meta = {
-      name: cd.name || null,
-      website: cd.website || null,
-      iconUrl: isOurValidator ? rawIcon : null,
-      iconDataUrl: null,
-      ts: Date.now(),
-    };
-    if (isOurValidator && meta.iconUrl) {
-      meta.iconDataUrl = await fetchImageAsDataUrl(meta.iconUrl);
-    }
-    return meta;
+    return { name: cd?.name || null, ts: Date.now() };
   } catch (err) {
     console.warn(`validator-info lookup failed for ${voteAddress}:`, err?.message);
     return null;
@@ -290,6 +253,7 @@ async function prefetchValidatorMetadata(stakes) {
     const v = s.parsed?.info?.stake?.delegation?.voter;
     if (v) votes.add(v);
   }
+  votes.delete(NETWORKS[currentNetwork].validator); // ours is known, see OWN_VALIDATOR
   const missing = [...votes].filter(v => {
     const cached = validatorMetaCache[v];
     if (!cached) return true;
@@ -464,17 +428,33 @@ async function withIndexedRpc(request) {
   return (await tryEndpoints(getIndexedEndpoints(), request)).result;
 }
 
+const RELAY_ATTEMPTS = 3;
+
+// Finds accounts through our relay, then through the indexed RPC. When Solana's
+// nodes are over their limit the relay says how long to wait; with `onWait` we do
+// and ask again, because asking sooner only extends the limit.
 // A custom RPC replaces every default provider, our relay included: the visitor
 // chose who sees their queries.
-async function discoverAccounts(kind, key, askRpc) {
-  if (!customRpcUrl && NETWORKS[currentNetwork].relay) {
+async function discoverAccounts(kind, key, askRpc, { onWait, isStale = () => false } = {}) {
+  if (customRpcUrl || !NETWORKS[currentNetwork].relay) return askRpc();
+  for (let attempt = 1; ; attempt++) {
+    let waitMs = 0;
     try {
       return await findAccountsViaRelay(kind, key);
     } catch (err) {
       console.warn('Account relay failed, asking the indexed RPC directly:', err?.message);
+      waitMs = err?.retryAfterMs ?? 0;
     }
+    if (isStale()) throw new Error('Superseded by a newer request');
+    try {
+      return await askRpc();
+    } catch (err) {
+      if (!onWait || !waitMs || attempt === RELAY_ATTEMPTS) throw err;
+    }
+    onWait(waitMs);
+    await new Promise(resolve => setTimeout(resolve, waitMs));
+    if (isStale()) throw new Error('Superseded by a newer request');
   }
-  return askRpc();
 }
 
 // Parsed account data in batches, from whichever general endpoint returns
@@ -588,22 +568,6 @@ function escapeHtml(s) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
-}
-
-// iconUrl from validator-info is user-controlled (whatever the validator
-// chose to publish). We allow https URLs with safe characters only — no
-// quotes/spaces/control chars that could break out of an HTML attribute.
-function isSafeHttpsUrl(s) {
-  if (typeof s !== 'string') return false;
-  try {
-    const parsed = new URL(s);
-    const forbidden = ['"', "'", '<', '>', '`'];
-    return parsed.protocol === 'https:'
-      && !/\s/.test(s)
-      && !forbidden.some(character => s.includes(character));
-  } catch {
-    return false;
-  }
 }
 
 // --- Network Toggle ---
@@ -1020,8 +984,8 @@ async function stakeSOL(amountSOL) {
 
 // Stake accounts where the wallet is the staker or the withdrawer. Both
 // queries must answer: a partial list would silently hide stakes.
-function discoverStakePubkeys(walletBase58) {
-  return discoverAccounts('stake-accounts', walletBase58, () => discoverStakePubkeysByRpc(walletBase58));
+function discoverStakePubkeys(walletBase58, options) {
+  return discoverAccounts('stake-accounts', walletBase58, () => discoverStakePubkeysByRpc(walletBase58), options);
 }
 
 async function discoverStakePubkeysByRpc(walletBase58) {
@@ -1074,7 +1038,13 @@ async function loadStakeAccountsFor(wallet, seq) {
   // getMultipleAccounts supplies the parsed data the UI works from.
   let all;
   try {
-    const pubkeys = await discoverStakePubkeys(wallet);
+    const pubkeys = await discoverStakePubkeys(wallet, {
+      isStale,
+      onWait: ms => {
+        const line = stakesList.querySelector('.stakes-loading');
+        if (line && !isStale()) line.lastChild.textContent = `Solana nodes are busy, trying again in ${Math.ceil(ms / 1000)} s...`;
+      },
+    });
     all = toStakeRecords(pubkeys, await fetchParsedAccounts(pubkeys));
   } catch (err) {
     if (isStale()) return;
@@ -1301,23 +1271,10 @@ function renderStakeAccounts(accounts) {
 
     // Render validator with name + icon if we have cached metadata, else
     // fall back to the truncated vote address.
-    const meta = validatorVote ? validatorMetaCache[validatorVote] : null;
-    // iconDataUrl is base64 we generated ourselves — safe. iconUrl is third-
-    // party (validator-published); reject if it has chars that could break
-    // out of the src attribute. AND only show icon at all for our own
-    // validator, never third-party (defense in depth — fetchValidatorMetaOnChain
-    // also skips loading icons for non-our validators, but old localStorage
-    // entries from before that change could still have data).
-    const rawIconUrl = isOurValidator
-      ? (meta?.iconDataUrl || (isSafeHttpsUrl(meta?.iconUrl) ? meta.iconUrl : null))
-      : null;
+    const meta = isOurValidator ? OWN_VALIDATOR : validatorMetaCache[validatorVote];
     const validatorLabel = meta?.name || (validatorVote ? truncateAddress(validatorVote) : '');
-    // Note: data: URLs from our own base64 conversion don't need escaping
-    // (we built them), but we escape anyway for consistency.
-    // No inline onerror here — our CSP blocks inline event handlers. The
-    // broken-icon fallback is wired up programmatically after appendChild.
-    const iconHtml = rawIconUrl
-      ? `<img src="${escapeHtml(rawIconUrl)}" alt="" class="stake-validator-icon" width="16" height="16">`
+    const iconHtml = isOurValidator
+      ? `<img src="${OWN_VALIDATOR.icon}" alt="" class="stake-validator-icon" width="16" height="16">`
       : '';
 
     // pubkey and validatorVote passed isValidPubkey at ingress; the values

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
-import { askUpstreams, findAccounts } from '../netlify/lib/find-accounts.mjs';
+import { createAsker, findAccounts } from '../netlify/lib/find-accounts.mjs';
 import { FIND_ACCOUNTS_URL, findAccountsViaRelay } from '../src/modules/rpc-accounts.js';
 
 const WALLET = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU';
@@ -57,23 +57,40 @@ describe('stake account relay', () => {
     expect(await response.json()).toEqual({ pubkeys: [STAKE_A] });
   });
 
-  test('tries the other endpoint, then both again after a pause', async () => {
+  test('one lookup costs each endpoint one query', async () => {
     const urls = [];
-    let pauses = 0;
-    globalThis.fetch = async (url, init) => {
-      urls.push(url);
-      expect(JSON.parse(init.body).method).toBe('getProgramAccounts');
-      return urls.length < 4 ? new Response('', { status: 429 }) : Response.json({ result: [{ pubkey: STAKE_A }] });
-    };
-    expect(await askUpstreams(['program', { offset: 12n }], { pause: async () => { pauses++; } })).toEqual([STAKE_A]);
-    expect(new Set(urls.slice(0, 2)).size).toBe(2);
-    expect(urls.every(url => /^https:\/\/api\.mainnet(-beta)?\.solana\.com$/.test(url))).toBe(true);
-    expect(pauses).toBe(1);
+    globalThis.fetch = async (url, init) => { urls.push(url); expect(JSON.parse(init.body).method).toBe('getProgramAccounts'); return Response.json({ result: [] }); };
+    expect((await findAccounts(post({ kind: 'stake-accounts', key: WALLET }), createAsker())).status).toBe(200);
+    expect(urls.sort()).toEqual(['https://api.mainnet-beta.solana.com', 'https://api.mainnet.solana.com']);
   });
 
-  test('an RPC error without a result is a failure', async () => {
+  test('an endpoint that answered 429 is left alone until its time is up', async () => {
+    let time = 0;
+    const urls = [];
+    const limited = new Set(['https://api.mainnet.solana.com']);
+    globalThis.fetch = async url => {
+      urls.push(url);
+      return limited.has(url) ? new Response('', { status: 429, headers: { 'retry-after': '10' } }) : Response.json({ result: [{ pubkey: STAKE_A }] });
+    };
+    const ask = createAsker(() => time);
+    expect(await ask(['program', { offset: 12n }])).toEqual([STAKE_A]); // the other one answers
+    limited.add('https://api.mainnet-beta.solana.com');
+    time = 2_000;
+    await expect(ask(['program', {}])).rejects.toThrow('429');
+    const before = urls.length;
+    time = 4_000;
+    const refused = await findAccounts(post({ kind: 'stake-accounts', key: WALLET }), ask);
+    expect(urls.length).toBe(before); // nobody was disturbed
+    expect(refused.status).toBe(503);
+    expect(refused.headers.get('retry-after')).toBe('6');
+    limited.clear();
+    time = 10_001;
+    expect(await ask(['program', {}])).toEqual([STAKE_A]);
+  });
+
+  test('an RPC error without a result is a failure and leaks no details', async () => {
     globalThis.fetch = async () => Response.json({ error: { code: -32005, message: 'secret detail' } });
-    await expect(askUpstreams(['program', {}], { pause: async () => {} })).rejects.toThrow('RPC error -32005');
+    await expect(createAsker()(['program', {}])).rejects.toThrow('RPC error -32005');
   });
 
   test('the page sends the address in the body only and rejects broken answers', async () => {
@@ -86,6 +103,8 @@ describe('stake account relay', () => {
       globalThis.fetch = async () => answer;
       await expect(findAccountsViaRelay('stake-accounts', WALLET)).rejects.toThrow();
     }
+    globalThis.fetch = async () => new Response('{}', { status: 503, headers: { 'retry-after': '7' } });
+    expect((await findAccountsViaRelay('stake-accounts', WALLET).catch(err => err)).retryAfterMs).toBe(7_000);
   });
 
   test('the function serves the path the page asks, for POST only, with a limit', async () => {

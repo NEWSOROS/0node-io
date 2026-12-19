@@ -1,10 +1,10 @@
-const CACHE_NAME = '0node-v6';
+const CACHE_NAME = '0node-v7';
 const STATIC_ASSETS = [
   '/',
   '/theme.js',
   '/fonts/inter-latin.woff2',
-  '/logo.svg',
-  '/logo.ico',
+  '/logo.svg?v=2',
+  '/logo.ico?v=2',
   '/manifest.json',
 ];
 

@@ -55,7 +55,12 @@ export async function findAccountsViaRelay(kind, key, timeoutMs = 12_000) {
     body: JSON.stringify({ kind, key }),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!response.ok) throw new Error(`Relay ${response.status}`);
+  if (!response.ok) {
+    const seconds = Number(response.headers.get('retry-after'));
+    throw Object.assign(new Error(`Relay ${response.status}`), {
+      retryAfterMs: seconds > 0 ? Math.min(seconds, 30) * 1000 : 0,
+    });
+  }
   const { pubkeys } = await response.json();
   if (!Array.isArray(pubkeys)) throw new Error('Relay returned no list');
   return pubkeys.filter(isValidPubkey);

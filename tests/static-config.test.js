@@ -23,7 +23,7 @@ describe('production configuration', () => {
 
   test('service worker cache version is explicitly bumped', () => {
     const sw = readFileSync('public/sw.js', 'utf8');
-    expect(sw).toContain("const CACHE_NAME = '0node-v6'");
+    expect(sw).toContain("const CACHE_NAME = '0node-v7'");
   });
 
   test('the service worker never caches the API', () => {
@@ -89,7 +89,16 @@ describe('production configuration', () => {
   test('files precached by the service worker exist', () => {
     const assets = read('public/sw.js').match(/STATIC_ASSETS = \[([^\]]+)\]/)[1].match(/'\/[^']+'/g).map(item => item.slice(1, -1));
     expect(assets.length).toBeGreaterThan(3);
-    expect(assets.filter(asset => !existsSync(`public${asset}`))).toEqual([]);
+    expect(assets.filter(asset => !existsSync(`public${asset.split('?')[0]}`))).toEqual([]);
+  });
+
+  test('every page asks for the same version of the logo', () => {
+    // sw.js answers from its cache first: an unversioned logo stays old for returning visitors.
+    const files = [...PAGES, 'public/sw.js', 'public/manifest.json', 'src/modules/staking.js'];
+    const links = files.flatMap(file => read(file).match(/\/logo(?:-app)?\.(?:svg|png|ico)[^"'\s)]*/g) ?? []);
+    expect(links.length).toBeGreaterThan(20);
+    expect(new Set(links.map(link => link.split('?')[1]))).toEqual(new Set(['v=2']));
+    expect(existsSync('public/logo.png')).toBe(true); // the address published on-chain
   });
 
   test('every storage key is disclosed in the privacy notice', () => {
